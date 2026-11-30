@@ -206,15 +206,15 @@ def team_sides(
 ) -> tuple[float, float]:
     """A team's (offense, defense) per possession under `b`: its players'
     columns at their shares (`rated_shares`, at `generic` of it), plus its
-    team column. A player `design` doesn't have counts at 0."""
+    team column and its conference's (`Design.team_columns`). A player
+    `design` doesn't have counts at 0."""
     at = {p: i for i, p in enumerate(design.players)}
     shares = rated_shares(at, shares, generic(team))
     offense = sum(s * b[2 * at[p]] for p, s in shares.items() if p in at)
     defense = sum(s * b[2 * at[p] + 1] for p, s in shares.items() if p in at)
-    if team in design.teams:
-        j = design.teams.index(team)
-        offense += b[design.team_column(j, "offense")]
-        defense += b[design.team_column(j, "defense")]
+    for o, d in design.team_columns(team):
+        offense += b[o]
+        defense += b[d]
     return float(offense), float(defense)
 
 
@@ -239,10 +239,9 @@ def net_sds(
             if p in at:
                 mix[2 * at[p], j] += s
                 mix[2 * at[p] + 1, j] += s
-        if team in design.teams:
-            k = design.teams.index(team)
-            mix[design.team_column(k, "offense"), j] += 1.0
-            mix[design.team_column(k, "defense"), j] += 1.0
+        for o, d in design.team_columns(team):
+            mix[o, j] += 1.0
+            mix[d, j] += 1.0
     if not teams:
         return {}
     z = solve_triangular(lower, mix, lower=True, check_finite=False)

@@ -32,7 +32,10 @@ and so is what it leaves besides its players (`SeasonEnd`):
   programs came out under all season; and nearly free, a team's first
   games swung it too far (weeks 1-2 too extreme, slope +0.24 of the
   error on the prediction). All of it predicts best (0.75 and 1.25 both
-  worse).
+  worse);
+- **each conference's column** (`conferences`), the level its teams share,
+  which only games between conferences tell apart: carried as a team's
+  is, at its own width (`conference_penalty`).
 
 A returner carries his own columns, not his rating as reported: that has a
 fifth of his team's column in it, which the team's carried column counts
@@ -110,6 +113,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import pyarrow as pa
 
+from .conferences import is_conference
 from .divisions import is_generic
 from .posterior import SIGMA, Reported
 from .ratings import Design, penalties
@@ -174,18 +178,41 @@ class ChainSettings:
     # bench freshman is next season's starter -- and carried, womens week-0
     # rmse goes 15.42 -> 15.55.
     role_at_end: bool = False
+    # >0: a column for each Division I conference (`conferences`), at this
+    # penalty (300 is a team column's ~5 per 100 a side; 3000 ~1.6), carried
+    # season to season as a team's is; 0 has none. `league_settings` has each
+    # league's (`CONFERENCE`).
+    conference_penalty: float = 0.0
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
 # residuals on log share, weeks 1-10 of 2014-2025 (see the module's docstring).
 ROLE = {"mens": (1.3, 0.35), "womens": (1.5, 0.9)}
 
+# Each league's `conference_penalty`. Weeks 1-10 of 2014-2025, margin rmse
+# (mse change, paired by game):
+#
+#     penalty        womens                       mens
+#     none           13.024                       11.957
+#     300            13.001 (-0.61 +- 0.30)       --
+#     1000           12.980 (-1.16 +- 0.23)       11.954 (-0.08 +- 0.10)
+#     3000           12.981 (-1.12 +- 0.14)       11.948 (-0.22 +- 0.06)
+#
+# 3000 is better in 11 of 12 seasons womens and 9 of 12 mens; the looser
+# ones gain more in 2014-2017 and give some back after.
+CONFERENCE = {"mens": 3000.0, "womens": 3000.0}
+
 
 def league_settings(league: str, **changes) -> ChainSettings:
     """The chain's settings for `league`: the defaults, its `ROLE` slopes,
-    and `changes`."""
+    its `CONFERENCE` penalty, and `changes`."""
     offense, defense = ROLE[league]
-    return replace(ChainSettings(role_offense=offense, role_defense=defense), **changes)
+    found = ChainSettings(
+        role_offense=offense,
+        role_defense=defense,
+        conference_penalty=CONFERENCE[league],
+    )
+    return replace(found, **changes)
 
 
 @dataclass(frozen=True)
@@ -205,13 +232,16 @@ def possession_shares(design: Design, weight: np.ndarray) -> Shares:
     possessions on the floor over his team's, his team the one he was on
     the floor for most.
     """
-    players, teams = len(design.players), len(design.teams)
+    players = len(design.players)
     share, team = np.full(players, np.nan), np.full(players, -1)
-    if not teams:
+    # a conference's column (`conferences`) is on the floor with every one of
+    # its teams' players, and is none of theirs
+    real = np.flatnonzero([not is_conference(t) for t in design.teams])
+    if not len(real):
         return Shares(share, team)
     x = design.matrix.tocsc()
     on_floor = x[:, 0 : 2 * players : 2].tocsr()
-    on_offense = x[:, 2 * players : 2 * players + 2 * teams : 2].tocsr()
+    on_offense = x[:, 2 * players + 2 * real].tocsr()
     together = (on_floor.T @ on_offense.multiply(weight[:, None])).tocsr()
     most = np.asarray(together.argmax(axis=1)).ravel()
     own = on_floor.T @ weight
@@ -220,7 +250,7 @@ def possession_shares(design: Design, weight: np.ndarray) -> Shares:
         (own > 0) & (whole > 0) & ~np.array([is_generic(p) for p in design.players])
     )
     share[played] = own[played] / whole[played]
-    team[played] = most[played]
+    team[played] = real[most[played]]
     return Shares(share, team)
 
 
@@ -370,6 +400,9 @@ def chained_priors(
                 pen[design.team_column(j, side)] = (
                     settings.sigma**2 / (settings.outside_sd / 100) ** 2
                 )
+        if is_conference(t):
+            for side in ("offense", "defense"):
+                pen[design.team_column(j, side)] = settings.conference_penalty
     var = np.zeros(2 * players)
     box_var = (settings.box_sd / 100) ** 2
     drift = ((settings.drift_sd if end else settings.week_drift_sd) / 100) ** 2
