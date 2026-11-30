@@ -67,6 +67,11 @@ from ten_minute_version.chain import (
     possession_shares,
 )
 from ten_minute_version.chain import development as chain_development
+from ten_minute_version.conferences import (
+    conference_data,
+    team_conferences,
+    with_conferences,
+)
 from ten_minute_version.context import (
     GameContext,
     context_table,
@@ -1891,6 +1896,8 @@ def _chain_fits(
     for season in range(first, last + 1):
         data = _load_chain_cache(cache, league, season)
         assert data is not None, f"no chain_weeks cache for {league} {season}"
+        if settings.conference_penalty > 0:
+            data = conference_data(data, team_conferences(league, season))
         rows, design = data["rows"], data["design"]
         grown = development_before(ratings, season)
 
@@ -1978,6 +1985,7 @@ def chain(
     role_defense: float | None = None,
     role_at_end: bool = False,
     carry_home: bool = True,
+    conference_penalty: float | None = None,
     write_ratings: bool = True,
     recruits: str = "./recruits",
     tables: str = "./stints",
@@ -1992,8 +2000,9 @@ def chain(
     `program` each team at that much of its last column; returners drift
     `week_drift_sd` per season in the weekly fits, `drift_sd` in the
     season-end fit that's carried. `role_offense` and `role_defense` are
-    the role slopes (`chain.ROLE`'s for the league unless given; 0 is off).
-    Real lineups mark a team down for the bench minutes of its blowouts, so
+    the role slopes (`chain.ROLE`'s for the league unless given; 0 is off),
+    and `conference_penalty` the conferences' columns' (`chain.CONFERENCE`'s
+    unless given; 0 is none). Real lineups mark a team down for the bench minutes of its blowouts, so
     judge a role change on predictions from shares, not on these. Writes each
     prediction's error under `cache`, and -- the chain, unless
     `write_ratings` is off -- each season's ratings with their sds,
@@ -2014,6 +2023,8 @@ def chain(
         outside_sd=outside_sd,
         role_at_end=role_at_end,
     )
+    if conference_penalty is not None:
+        settings = dataclasses.replace(settings, conference_penalty=conference_penalty)
     if role_offense is not None or role_defense is not None:
         settings = dataclasses.replace(
             settings,
@@ -2092,6 +2103,11 @@ def chain(
             + f"-role{settings.role_offense:g},{settings.role_defense:g}"
             + ("-at-end" if settings.role_at_end else "")
             + ("" if carry_home else "-nohome")
+            + (
+                f"-conference{settings.conference_penalty:g}"
+                if settings.conference_penalty
+                else ""
+            )
         )
     )
     path = Path(cache) / f"{league}-{tag}-errors.parquet"
@@ -2127,12 +2143,8 @@ def _available(
         healthy = healthy_shares(expected, games)
         chances = chances_in(league, list(healthy), games)
         net = expected_net(healthy, values, chances, games)
-        if team in design.teams:
-            j = design.teams.index(team)
-            net += float(
-                b[design.team_column(j, "offense")]
-                + b[design.team_column(j, "defense")]
-            )
+        for o, d in design.team_columns(team):
+            net += float(b[o] + b[d])
         out[team] = net
     return out
 
@@ -2463,6 +2475,13 @@ def live(
         before = {g for g in set(rows.game_id) if day[g] < cut}
         if before:
             design = Design.build(rows, teams=True)
+            if settings.conference_penalty > 0:
+                design, _ = with_conferences(
+                    design,
+                    np.asarray(rows.offense_team, object),
+                    np.asarray(rows.defense_team, object),
+                    team_conferences(league, season),
+                )
             train = np.array([g in before for g in rows.game_id])
             lines = list(read_box_lines(summaries, league, season))
             profile = box_profile(lines, before)
@@ -2561,8 +2580,13 @@ def live(
     teams = sorted(set(projected) | set(played))
     unplayed = [t for t in teams if not games.get(t)]
     generic = division_generics(league, season)
+    conference = (
+        team_conferences(league, season) if settings.conference_penalty > 0 else None
+    )
     blank = prior_design(
-        [p for p, _ in roster] + list(GENERICS), [*frozen.last_end.teams, *unplayed]
+        [p for p, _ in roster] + list(GENERICS),
+        [*frozen.last_end.teams, *unplayed],
+        {t: c for t in unplayed if (c := conference(t))} if conference else None,
     )
     prior_mean, prior_penalty = chained_priors(
         blank,

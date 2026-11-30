@@ -153,10 +153,27 @@ class Design:
     rows: int
     players: list[str]
     teams: list[str]
+    # each team's conference, as its id among `teams`, when the design has
+    # their columns (`conferences.with_conferences`); None when it hasn't. A
+    # design pickled before this reads the default.
+    conferences: Mapping[str, str] | None = None
 
     @property
     def columns(self) -> int:
         return 2 * len(self.players) + 2 * len(self.teams) + 2
+
+    def team_columns(self, team: str) -> list[tuple[int, int]]:
+        """The (offense, defense) column pairs a team's own rating is summed
+        from beside its players': its team column, and its conference's, each
+        if the design has it."""
+        found = []
+        for t in (team, (self.conferences or {}).get(team)):
+            if t is not None and t in self.teams:
+                j = self.teams.index(t)
+                found.append(
+                    (self.team_column(j, "offense"), self.team_column(j, "defense"))
+                )
+        return found
 
     @property
     def baseline(self) -> int:

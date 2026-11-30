@@ -17,7 +17,7 @@ at their priors alone: a design with no rows (`prior_design`), its means
 the chain's priors.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date
 
@@ -62,16 +62,23 @@ class LiveKit:
     profile: ProfileState | None = None
 
 
-def prior_design(players: Iterable[str], teams: Iterable[str]) -> Design:
+def prior_design(
+    players: Iterable[str],
+    teams: Iterable[str],
+    conferences: Mapping[str, str] | None = None,
+) -> Design:
     """A design with columns for `players` and `teams` and no rows: what a
-    team that hasn't played is rated in."""
+    team that hasn't played is rated in. `conferences`, if given, is each
+    team's conference (`conferences.conference_id`), whose columns it also
+    has, so a team is rated at its conference's prior too."""
     return Design(
         np.empty(0, int),
         np.empty(0, int),
         np.empty(0),
         0,
         sorted(set(players)),
-        sorted(set(teams)),
+        sorted({*teams, *(conferences or {}).values()}),
+        dict(conferences) if conferences else None,
     )
 
 
