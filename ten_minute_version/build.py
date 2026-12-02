@@ -1854,6 +1854,17 @@ class _WeekFit:
     penalty: np.ndarray | None = None
 
 
+@dataclass(frozen=True)
+class Carried:
+    """What a season's end leaves the chain's next season: every player's
+    state and the season's end (`chain.SeasonEnd`). `_chain_fits` resumes
+    from one."""
+
+    season: int
+    states: Mapping[str, PlayerState]
+    last_end: SeasonEnd
+
+
 def _chain_fits(
     league: str,
     settings: ChainSettings,
@@ -1869,6 +1880,8 @@ def _chain_fits(
     at_end: Callable[[int, dict, np.ndarray, np.ndarray, np.ndarray], np.ndarray]
     | None = None,
     final: dict | None = None,
+    resume: Carried | None = None,
+    carried: Callable[[Carried], None] | None = None,
 ) -> Iterator[_WeekFit]:
     """
     The chain (`ten_minute_version.chain`), fitted week by week: every
@@ -1878,7 +1891,10 @@ def _chain_fits(
     weights)`, if given, sees each end fit and returns its columns'
     posterior variances; otherwise only those are computed. `final`, if
     given, gets what the last season carries to the next: its "states" and
-    "last_end". `weeks` -1 fits only each season's end.
+    "last_end". `weeks` -1 fits only each season's end. `resume` starts after
+    the season it was carried from, as if the seasons before had been fitted;
+    `carried`, if given, sees what each season but the last carries, once its
+    weeks have been yielded -- the two are how `team_ratings` checkpoints.
     """
     ratings = _rating_tables(league, tables)
     _needed(ratings, range(first, last), "season_ratings.parquet", "season_ratings")
@@ -1891,9 +1907,9 @@ def _chain_fits(
             "defense", r, season
         )
 
-    states: dict[str, PlayerState] = {}
-    last_end = SeasonEnd()
-    for season in range(first, last + 1):
+    states: dict[str, PlayerState] = dict(resume.states) if resume else {}
+    last_end = resume.last_end if resume else SeasonEnd()
+    for season in range((resume.season + 1) if resume else first, last + 1):
         data = _load_chain_cache(cache, league, season)
         assert data is not None, f"no chain_weeks cache for {league} {season}"
         if settings.conference_penalty > 0:
@@ -1962,6 +1978,8 @@ def _chain_fits(
                 # carrying needs only each column's variance
                 square = variances(design, w, pen, settings.sigma)
             states = carry(design, b, square, design.column_squares(w), season, states)
+            if carried is not None and season < last:
+                carried(Carried(season, states, last_end))
     if final is not None:
         final["states"], final["last_end"] = states, last_end
 
@@ -2159,6 +2177,7 @@ def team_ratings(
     tables: str = "./stints",
     cache: str = CHAIN_WEEKS,
     out: str = "./team-ratings",
+    checkpoint: str | None = None,
 ):
     """
     Every team's rating as of each week's cut in every season after
@@ -2175,6 +2194,12 @@ def team_ratings(
     transfer who arrived in December -- read further from a real roster,
     not nearer: it drops everyone who starts a season hurt, whom a roster
     lists. Womens Brier in Cassandra +56e-5 against everyone.
+
+    `checkpoint`, a file path, makes the backfill resumable: after each
+    season it saves what the chain carries into the next and the rows so
+    far, and a run that finds a save for the same league, seasons and weeks
+    starts after its season. A league is one to four hours, and a spot
+    reclaim otherwise costs all of it. The rows come out the same either way.
     """
     spells = _spells(league, tables)
     _needed(spells, range(first, last + 1), "minutes.parquet", "minutes")
@@ -2223,8 +2248,26 @@ def team_ratings(
     day: dict[str, date] = {}
     row_day = np.array([], object)
     generic = division_generics(league, first)
+    key = {"league": league, "first": first, "last": last, "weeks": weeks}
+    saved = _load_checkpoint(checkpoint, key)
+    if saved is not None:
+        found = saved["found"]
+        print(f"{league}: resuming after {saved['carried'].season}", flush=True)
+
+    def save(carried: Carried) -> None:
+        _save_checkpoint(checkpoint, {**key, "carried": carried, "found": found})
+
     for fit in _chain_fits(
-        league, league_settings(league), first, last, weeks, recruits, tables, cache
+        league,
+        league_settings(league),
+        first,
+        last,
+        weeks,
+        recruits,
+        tables,
+        cache,
+        resume=saved["carried"] if saved else None,
+        carried=save if checkpoint else None,
     ):
         if fit.week == 0:
             generic = division_generics(league, fit.season)
@@ -2310,6 +2353,32 @@ def team_ratings(
     path.parent.mkdir(parents=True, exist_ok=True)
     pyarrow.csv.write_csv(pa.Table.from_pylist(found, TEAM_RATING_SCHEMA), path)
     print(f"wrote {path}: {len(found)} rows")
+
+
+def _load_checkpoint(path: str | None, key: Mapping) -> dict | None:
+    """A `team_ratings` save at `path` for the same run (`key`), or None:
+    no path, no file, or a save from other seasons or settings."""
+    if path is None or not Path(path).exists():
+        return None
+    with Path(path).open("rb") as file:
+        saved = pickle.load(file)
+    if any(saved.get(k) != v for k, v in key.items()):
+        print(f"{path}: a save for another run, ignored", flush=True)
+        return None
+    return saved
+
+
+def _save_checkpoint(path: str | None, saved: Mapping) -> None:
+    """`saved` to `path`, whole or not at all: written beside it, then moved
+    over it, so a reclaim mid-write leaves the last save."""
+    if path is None:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".partial")
+    with partial.open("wb") as file:
+        pickle.dump(dict(saved), file, protocol=5)
+    partial.replace(target)
 
 
 LIVE_KIT = "./live"
