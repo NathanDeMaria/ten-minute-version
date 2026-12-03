@@ -2178,6 +2178,7 @@ def team_ratings(
     cache: str = CHAIN_WEEKS,
     out: str = "./team-ratings",
     checkpoint: str | None = None,
+    settings: Mapping | None = None,
 ):
     """
     Every team's rating as of each week's cut in every season after
@@ -2200,6 +2201,11 @@ def team_ratings(
     far, and a run that finds a save for the same league, seasons and weeks
     starts after its season. A league is one to four hours, and a spot
     reclaim otherwise costs all of it. The rows come out the same either way.
+
+    `settings` overrides the chain's (`chain.league_settings`), e.g.
+    `{"role_offense": 0.75}`: how a setting is judged on predictions from
+    pregame shares, the way a game is predicted, rather than on the real
+    lineups `chain` scores -- which a role change can't be judged on.
     """
     spells = _spells(league, tables)
     _needed(spells, range(first, last + 1), "minutes.parquet", "minutes")
@@ -2248,7 +2254,13 @@ def team_ratings(
     day: dict[str, date] = {}
     row_day = np.array([], object)
     generic = division_generics(league, first)
-    key = {"league": league, "first": first, "last": last, "weeks": weeks}
+    key = {
+        "league": league,
+        "first": first,
+        "last": last,
+        "weeks": weeks,
+        "settings": dict(settings or {}),
+    }
     saved = _load_checkpoint(checkpoint, key)
     if saved is not None:
         found = saved["found"]
@@ -2259,7 +2271,7 @@ def team_ratings(
 
     for fit in _chain_fits(
         league,
-        league_settings(league),
+        league_settings(league, **(settings or {})),
         first,
         last,
         weeks,
