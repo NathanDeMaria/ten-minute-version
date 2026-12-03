@@ -2145,13 +2145,32 @@ def _available(
     projected: Mapping[str, Mapping[str, float]],
     season_games: SeasonGames,
     as_of: date,
+    box: np.ndarray | None = None,
+    absent: tuple[float, float] = (1.0, 0.0),
 ) -> dict[str, float]:
     """Each of `teams`' net per possession averaged over who might miss its
     next game (`availability.expected_net`), from its games so far. A team
     that hasn't played has nothing yet to say who's missing, and one rated
-    as the generic player has no one to miss: neither is here."""
+    as the generic player has no one to miss: neither is here.
+
+    `absent` (own, box) values what a team loses when a player misses: his
+    own columns times the first, plus his box-score prior (`box`, over the
+    design's columns) times the second, for a player who has one. Only the
+    drop is valued that way; the team at full strength stays at its own
+    columns, so (1, 0) is the plain expected net. On 2025-26's held-out
+    games a regular's absence cost his team about 0.8 of his own columns
+    and 1.2 of his box value womens, 0.3 and 1.0 mens."""
     at = {p: i for i, p in enumerate(design.players)}
     values = {p: float(b[2 * i] + b[2 * i + 1]) for p, i in at.items()}
+    blend = None
+    if box is not None and absent != (1.0, 0.0):
+        own_w, box_w = absent
+        blend = {
+            p: own_w * values[p] + box_w * float(box[2 * i] + box[2 * i + 1])
+            if box[2 * i] or box[2 * i + 1]
+            else values[p]
+            for p, i in at.items()
+        }
     out = {}
     for team in teams:
         games = season_games.before(team, as_of)
@@ -2161,6 +2180,13 @@ def _available(
         healthy = healthy_shares(expected, games)
         chances = chances_in(league, list(healthy), games)
         net = expected_net(healthy, values, chances, games)
+        if blend is not None:
+            everyone = {p: 1.0 for p in healthy}
+            full = expected_net(healthy, values, everyone, games)
+            lost = expected_net(healthy, blend, everyone, games) - expected_net(
+                healthy, blend, chances, games
+            )
+            net = full - lost
         for o, d in design.team_columns(team):
             net += float(b[o] + b[d])
         out[team] = net
@@ -2179,6 +2205,8 @@ def team_ratings(
     out: str = "./team-ratings",
     checkpoint: str | None = None,
     settings: Mapping | None = None,
+    absent_own: float = 1.0,
+    absent_box: float = 0.0,
 ):
     """
     Every team's rating as of each week's cut in every season after
@@ -2206,6 +2234,8 @@ def team_ratings(
     `{"role_offense": 0.75}`: how a setting is judged on predictions from
     pregame shares, the way a game is predicted, rather than on the real
     lineups `chain` scores -- which a role change can't be judged on.
+    `absent_own` and `absent_box` value a missing player in the available
+    net (`_available`).
     """
     spells = _spells(league, tables)
     _needed(spells, range(first, last + 1), "minutes.parquet", "minutes")
@@ -2260,6 +2290,7 @@ def team_ratings(
         "last": last,
         "weeks": weeks,
         "settings": dict(settings or {}),
+        "absent": [absent_own, absent_box],
     }
     saved = _load_checkpoint(checkpoint, key)
     if saved is not None:
@@ -2348,6 +2379,8 @@ def team_ratings(
                     projected,
                     season_games,
                     as_of,
+                    fit.data["weeks"][fit.week]["box"],
+                    (absent_own, absent_box),
                 ),
                 net_sds(
                     fit.data["design"],
