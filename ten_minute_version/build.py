@@ -2136,6 +2136,17 @@ def chain(
         _chain_summary(errors, pq.read_table(reference).to_pylist())
 
 
+# How a team's available net (`_available`) values a player who might miss:
+# (own, box), his own columns times the first plus his box-score prior times
+# the second. Measured on 2025-26 held-out games, a regular's absence cost
+# about 0.8 own + 1.2 box womens and 0.3 + 1.0 mens. Womens team-ratings
+# backfills, 2014-2025, scored from pregame shares: (0.8, 1.2) Brier
+# -1.38e-4 (t -6.3, 11 of 12 seasons), -16.4e-4 on the 6% of games it moves;
+# (1, 1) -1.32; (0.5, 1) -0.80; box alone (0, 1) +0.23. Through Cassandra's
+# glicko_players at its published fit, 2019-2025: -1.24 +- 0.32e-4.
+ABSENT: dict[str, tuple[float, float]] = {"mens": (1.0, 0.0), "womens": (0.8, 1.2)}
+
+
 def _available(
     league: str,
     design: Design,
@@ -2205,8 +2216,8 @@ def team_ratings(
     out: str = "./team-ratings",
     checkpoint: str | None = None,
     settings: Mapping | None = None,
-    absent_own: float = 1.0,
-    absent_box: float = 0.0,
+    absent_own: float | None = None,
+    absent_box: float | None = None,
 ):
     """
     Every team's rating as of each week's cut in every season after
@@ -2235,8 +2246,11 @@ def team_ratings(
     pregame shares, the way a game is predicted, rather than on the real
     lineups `chain` scores -- which a role change can't be judged on.
     `absent_own` and `absent_box` value a missing player in the available
-    net (`_available`).
+    net (`_available`); `ABSENT`'s for the league unless given.
     """
+    default_own, default_box = ABSENT[league]
+    absent_own = default_own if absent_own is None else absent_own
+    absent_box = default_box if absent_box is None else absent_box
     spells = _spells(league, tables)
     _needed(spells, range(first, last + 1), "minutes.parquet", "minutes")
     _needed(
@@ -2605,7 +2619,7 @@ def live(
                 season,
                 frozen.states,
                 newcomer,
-                BoxModel.load(league).prior(design, profile),
+                box_prior := BoxModel.load(league).prior(design, profile),
                 np.array([p in seen for p in design.players]),
                 settings,
                 frozen.grown,
@@ -2672,6 +2686,8 @@ def live(
                 {},
                 season_games,
                 cut,
+                box_prior,
+                ABSENT[league],
             )
     listed = (
         [
