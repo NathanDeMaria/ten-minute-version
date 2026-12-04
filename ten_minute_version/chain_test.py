@@ -10,6 +10,7 @@ from .chain import (
     PlayerState,
     SeasonEnd,
     Shares,
+    box_shift,
     carry,
     chained_priors,
     chained_table,
@@ -370,6 +371,22 @@ def test_role_shift_floors_small_shares_and_skips_who_hasnt_played():
     weight = shares.share[:4]
     expected = below - (weight * below).sum() / weight.sum()
     assert role_shift(shares, settings) == pytest.approx([*expected, 0.0])
+
+
+def test_box_shift_centres_each_team_on_its_share_weighted_box():
+    # two players on team 0, one on team 1, one unplayed, one without a box
+    shares = Shares(
+        np.array([0.75, 0.25, 0.5, np.nan, 0.5]), np.array([0, 0, 1, -1, 1])
+    )
+    box = np.array([0.04, -0.02, 0.0, 0.02, 0.03, 0.01, 0.05, 0.05, 0.09, 0.09])
+    has_box = np.array([True, True, True, True, False])
+    shift = box_shift(shares, box, has_box)
+    # team 0's offense average 0.75*0.04 + 0.25*0.0 = 0.03; defense -0.01
+    assert shift[:4] == pytest.approx([0.01, -0.01, -0.03, 0.03])
+    # team 1's only boxed player is its own average
+    assert shift[4:] == pytest.approx([0.0] * 6)
+    weight = shares.share[:2]
+    assert (weight * shift[0:4:2]).sum() == pytest.approx(0.0)
 
 
 def test_league_settings_has_each_leagues_role_slopes_and_keeps_them_weekly():
