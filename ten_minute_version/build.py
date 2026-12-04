@@ -2143,8 +2143,11 @@ def chain(
 # backfills, 2014-2025, scored from pregame shares: (0.8, 1.2) Brier
 # -1.38e-4 (t -6.3, 11 of 12 seasons), -16.4e-4 on the 6% of games it moves;
 # (1, 1) -1.32; (0.5, 1) -0.80; box alone (0, 1) +0.23. Through Cassandra's
-# glicko_players at its published fit, 2019-2025: -1.24 +- 0.32e-4.
-ABSENT: dict[str, tuple[float, float]] = {"mens": (1.0, 0.0), "womens": (0.8, 1.2)}
+# glicko_players at its published fit, 2019-2025: -1.24 +- 0.32e-4. Mens
+# backfills through the same, 2014-2025, paired by game: (0.3, 1.0) -0.42 +-
+# 0.16e-4 (10 of 12 seasons; 2019-2025 -0.54 +- 0.21); (0.5, 1) -0.42 +-
+# 0.15 (8 of 12); (0.8, 1.2) -0.24; (1, 1) -0.11.
+ABSENT: dict[str, tuple[float, float]] = {"mens": (0.3, 1.0), "womens": (0.8, 1.2)}
 
 
 def _available(
