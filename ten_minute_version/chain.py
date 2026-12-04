@@ -183,6 +183,17 @@ class ChainSettings:
     # season to season as a team's is; 0 has none. `league_settings` has each
     # league's (`CONFERENCE`).
     conference_penalty: float = 0.0
+    # A player's prior mean, per side, moved by `credit_box` times his
+    # box-score prior's distance from his team's (`box_shift`): less his
+    # team's share-weighted average of it, so a team's usual lineup sums to
+    # what it did and credit moves to the players whose box scores produce.
+    # The fit leaves a team's regulars' credit among them and its column
+    # (they're on the floor together), short of what they're worth when one
+    # is out or moves on. Nothing for a player who hasn't played yet, or at
+    # 0 (the default). `credit_at_end`: the season-end fit, the one carried,
+    # moves its priors too, so a returner or a transfer carries it.
+    credit_box: float = 0.0
+    credit_at_end: bool = True
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -271,6 +282,28 @@ def role_shift(shares: Shares, settings: ChainSettings) -> np.ndarray:
     average = np.bincount(teams, weights=weight * below) / np.maximum(total, 1e-12)
     out = np.zeros(len(shares.share))
     out[played] = below - average[teams]
+    return out
+
+
+def box_shift(shares: Shares, box: np.ndarray, has_box: np.ndarray) -> np.ndarray:
+    """
+    Per column of a design's players (offense, defense interleaved), each
+    played player's box-score prior less his team's average of it, weighted
+    by share: what a team's usual lineup sums to stays put. 0 for a player
+    who hasn't played or has no box score.
+    """
+    players = len(shares.share)
+    out = np.zeros(2 * players)
+    played = np.flatnonzero((shares.team >= 0) & has_box[:players])
+    if not len(played):
+        return out
+    teams = shares.team[played]
+    weight = shares.share[played]
+    total = np.maximum(np.bincount(teams, weights=weight), 1e-12)
+    for side in (0, 1):
+        found = box[2 * played + side]
+        average = np.bincount(teams, weights=weight * found) / total
+        out[2 * played + side] = found - average[teams]
     return out
 
 
@@ -437,6 +470,9 @@ def chained_priors(
             below = role_shift(shares, settings)
             mean[0 : 2 * players : 2] += settings.role_offense / 100 * below
             mean[1 : 2 * players : 2] += settings.role_defense / 100 * below
+    if shares is not None and settings.credit_box:
+        if not end or settings.credit_at_end:
+            mean[: 2 * players] += settings.credit_box * box_shift(shares, box, has_box)
     pen[: 2 * players] = settings.sigma**2 / var
     return mean, pen
 
