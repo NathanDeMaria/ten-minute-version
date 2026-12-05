@@ -194,6 +194,22 @@ class ChainSettings:
     # season-end fit, the one carried, moves too; leaving it out measured the
     # same, as each season's own box scores move a returner again.
     credit_box: float = 0.0
+    # Experiments toward one joint player state (claude/joint-state).
+    # A returner's carried own columns kept at `carry_rho` per season since
+    # he was rated, the rest pulled to 0 (his team's level): an AR(1) carry.
+    # With `carry_sd` > 0 his variance follows it to the stationary
+    # `carry_sd` per 100 a side (rho^2 v + (1 - rho^2) sd^2); at 0 only the
+    # mean moves. Drift is added either way.
+    carry_rho: float = 1.0
+    carry_sd: float = 0.0
+    # The box-score prior's value times this: >1 undoes the attenuation of a
+    # BoxModel learned on shrunk ratings, level and all (`credit_box` scales
+    # only what's within a team).
+    box_scale: float = 1.0
+    # >0: the box-score prior's variance times (1 + this / the player's
+    # possessions on the floor so far), so a few games' box score counts for
+    # less than a season's; 0 gives every box score `box_sd`.
+    box_exposure: float = 0.0
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -253,6 +269,8 @@ class Shares:
 
     share: np.ndarray
     team: np.ndarray
+    # each player's offensive possessions on the floor
+    possessions: np.ndarray | None = None
 
 
 def possession_shares(design: Design, weight: np.ndarray) -> Shares:
@@ -281,7 +299,7 @@ def possession_shares(design: Design, weight: np.ndarray) -> Shares:
     )
     share[played] = own[played] / whole[played]
     team[played] = real[most[played]]
-    return Shares(share, team)
+    return Shares(share, team, np.asarray(own, float))
 
 
 def role_shift(shares: Shares, settings: ChainSettings) -> np.ndarray:
@@ -469,9 +487,16 @@ def chained_priors(
             step = (grown or {}).get(min(state.seasons, 3), (0.0, 0.0))
             if not settings.development or generic:
                 step = (0.0, 0.0)
-            mean[o], mean[d] = state.offense + step[0], state.defense + step[1]
-            var[o] = state.var_offense + drift * gap
-            var[d] = state.var_defense + drift * gap
+            keep = 1.0 if generic else settings.carry_rho**gap
+            mean[o] = keep * state.offense + step[0]
+            mean[d] = keep * state.defense + step[1]
+            if settings.carry_sd > 0 and not generic:
+                stationary = (1 - keep**2) * (settings.carry_sd / 100) ** 2
+                var[o] = keep**2 * state.var_offense + stationary + drift * gap
+                var[d] = keep**2 * state.var_defense + stationary + drift * gap
+            else:
+                var[o] = state.var_offense + drift * gap
+                var[d] = state.var_defense + drift * gap
         else:
             (mean[o], var[o]), (mean[d], var[d]) = newcomer(p, season)
         if generic:
@@ -480,9 +505,20 @@ def chained_priors(
         if settings.flat_sd > 0:
             var[o] = var[d] = (settings.flat_sd / 100) ** 2
         if has_box[i]:
+            seen_var = box_var
+            if (
+                settings.box_exposure > 0
+                and shares is not None
+                and shares.possessions is not None
+            ):
+                seen_var = box_var * (
+                    1 + settings.box_exposure / max(shares.possessions[i], 1.0)
+                )
             for c in (o, d):
-                weight = 1 / var[c] + 1 / box_var
-                mean[c] = (mean[c] / var[c] + box[c] / box_var) / weight
+                weight = 1 / var[c] + 1 / seen_var
+                mean[c] = (
+                    mean[c] / var[c] + settings.box_scale * box[c] / seen_var
+                ) / weight
                 var[c] = 1 / weight
     if shares is not None and (settings.role_offense or settings.role_defense):
         if not end or settings.role_at_end:
@@ -490,7 +526,9 @@ def chained_priors(
             mean[0 : 2 * players : 2] += settings.role_offense / 100 * below
             mean[1 : 2 * players : 2] += settings.role_defense / 100 * below
     if shares is not None and settings.credit_box:
-        mean[: 2 * players] += settings.credit_box * box_shift(shares, box, has_box)
+        mean[: 2 * players] += settings.credit_box * box_shift(
+            shares, settings.box_scale * box, has_box
+        )
     pen[: 2 * players] = settings.sigma**2 / var
     return mean, pen
 

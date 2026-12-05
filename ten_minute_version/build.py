@@ -2008,6 +2008,8 @@ def chain(
     recruits: str = "./recruits",
     tables: str = "./stints",
     cache: str = CHAIN_WEEKS,
+    settings: Mapping | None = None,
+    score: str = "lineups",
 ):
     """
     Chained ratings (`ten_minute_version.chain`), tested week by week: in
@@ -2027,8 +2029,14 @@ def chain(
     chained_ratings.parquet next to its tables; prints the errors by week
     against the baseline's, if run. Run `chain_weeks` first (and
     `season_ratings`, for development).
+
+    `settings` overrides any of the chain's settings last, as
+    `team_ratings`' does. `score` "shares" predicts each game from its
+    sides' players' shares so far instead of its lineups (`_share_margins`):
+    how a lineup-composition change has to be judged.
     """
-    settings = league_settings(
+    overrides = dict(settings or {})
+    chosen = league_settings(
         league,
         box_sd=box_sd,
         drift_sd=drift_sd,
@@ -2042,20 +2050,21 @@ def chain(
         role_at_end=role_at_end,
     )
     if conference_penalty is not None:
-        settings = dataclasses.replace(settings, conference_penalty=conference_penalty)
+        chosen = dataclasses.replace(chosen, conference_penalty=conference_penalty)
     if role_offense is not None or role_defense is not None:
-        settings = dataclasses.replace(
-            settings,
+        chosen = dataclasses.replace(
+            chosen,
             role_offense=role_offense or 0.0,
             role_defense=role_defense or 0.0,
         )
+    chosen = dataclasses.replace(chosen, **overrides)
     ratings = _rating_tables(league, tables)
     errors: list[dict] = []
 
     def write_table(season, data, b, pen, w) -> np.ndarray:
         """The season's chained_ratings.parquet; its covariance's diagonal."""
         rows, design = data["rows"], data["design"]
-        cov = covariance(design, w, pen, settings.sigma)
+        cov = covariance(design, w, pen, chosen.sigma)
         square = np.diagonal(cov).copy()
         reported = Reported.build(rows, design)
         names = {r["athlete_id"]: r["athlete_name"] for r in ratings.get(season, [])}
@@ -2084,7 +2093,7 @@ def chain(
     current = None
     for fit in _chain_fits(
         league,
-        settings,
+        chosen,
         first,
         last,
         weeks,
@@ -2101,7 +2110,12 @@ def chain(
             current = fit.season
         rows, design = fit.data["rows"], fit.data["design"]
         games = np.array(fit.data["weeks"][fit.week]["test"], object)
-        predicted, actual = game_margins(rows, design.times(fit.b), games)
+        if score == "shares":
+            games, predicted, actual = _share_margins(
+                rows, design, fit.b, fit.train, games
+            )
+        else:
+            predicted, actual = game_margins(rows, design.times(fit.b), games)
         errors += [
             {"season": fit.season, "week": fit.week, "game_id": g, "error": float(e)}
             for g, e in zip(games, predicted - actual)
@@ -2118,22 +2132,115 @@ def chain(
             + (f"-flat{flat_sd:g}" if flat_sd else "")
             + (f"-program{program:g}" if program else "")
             + (f"-outside{outside_sd:g}" if outside_sd != 10.0 else "")
-            + f"-role{settings.role_offense:g},{settings.role_defense:g}"
-            + ("-at-end" if settings.role_at_end else "")
+            + f"-role{chosen.role_offense:g},{chosen.role_defense:g}"
+            + ("-at-end" if chosen.role_at_end else "")
             + ("" if carry_home else "-nohome")
             + (
-                f"-conference{settings.conference_penalty:g}"
-                if settings.conference_penalty
+                f"-conference{chosen.conference_penalty:g}"
+                if chosen.conference_penalty
                 else ""
             )
+            + "".join(f"-{k}{v:g}" for k, v in sorted(overrides.items()))
         )
-    )
+    ) + ("-shares" if score == "shares" else "")
     path = Path(cache) / f"{league}-{tag}-errors.parquet"
     pq.write_table(pa.Table.from_pylist(errors), path)
     print(f"wrote {path}")
     reference = Path(cache) / f"{league}-baseline-errors.parquet"
     if variant != "baseline" and reference.exists():
         _chain_summary(errors, pq.read_table(reference).to_pylist())
+
+
+# `_share_margins`: a player with no share yet, who played, counts at this
+# share; a team's rotation (this share so far and up) counts only if he played,
+# and its bench at its usual share whether it played or not -- a bench
+# player's minutes are usage, not availability.
+_SHARE_NEW = 0.05
+_SHARE_ROTATION = 0.2
+
+
+def _share_margins(
+    rows: Rows,
+    design: Design,
+    b: np.ndarray,
+    train: np.ndarray,
+    games: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Each of `games`' home margin predicted as a game is before it's played:
+    each side its team's players at their shares of its possessions in the
+    `train` rows (`possession_shares`) -- its rotation if they played, its
+    bench as usual, anyone new who played at `_SHARE_NEW` -- scaled to five,
+    with its team's columns (and its conference's); at the game's
+    possessions. A generic side is its generic players. (games, predicted,
+    actual) for the games with both sides in the rows.
+
+    The lineups that played can't judge a change in how a team's credit is
+    split: a bench plays most in its team's blowouts, so a bench marked down
+    marks its team down in exactly the games it won big.
+    """
+    players = len(design.players)
+    shares = possession_shares(design, (rows.possessions * train).astype(float))
+    on_floor = design.matrix.tocsc()[:, 0 : 2 * players : 2].tocsr()
+    generic = np.array([is_generic(p) for p in design.players])
+    team_at = {t: j for j, t in enumerate(design.teams)}
+    wanted = set(games)
+    by_game: dict[str, list[int]] = {}
+    for i, g in enumerate(rows.game_id):
+        if g in wanted:
+            by_game.setdefault(g, []).append(i)
+    found, predicted, actual = [], [], []
+    for g in games:
+        idx = np.array(by_game.get(g, []), int)
+        if not len(idx):
+            continue
+        sides = {}
+        for home_side in (True, False):
+            r = idx[rows.offense_home[idx] == home_side]
+            if not len(r):
+                break
+            sub = on_floor[r]
+            played = np.unique(sub.indices[sub.data > 0])
+            team_id = rows.offense_team[r[0]]
+            team = team_at.get(team_id, -1) if team_id else -1
+            if generic[played].any():
+                # a generic side is one column, the whole side's
+                chosen = played[generic[played]]
+                weight = np.ones(len(chosen))
+            else:
+                mine = (shares.team == team) & (team >= 0)
+                share = np.where(np.isnan(shares.share), _SHARE_NEW, shares.share)
+                did = np.zeros(players, bool)
+                did[played] = True
+                chosen = np.flatnonzero(
+                    (mine & (share >= _SHARE_ROTATION) & did)
+                    | (mine & (share < _SHARE_ROTATION))
+                    | (did & ~mine)
+                )
+                weight = 5 * share[chosen] / share[chosen].sum()
+            offense = float((b[2 * chosen] * weight).sum())
+            defense = float((b[2 * chosen + 1] * weight).sum())
+            if team_id:
+                for o, d in design.team_columns(team_id):
+                    offense += float(b[o])
+                    defense += float(b[d])
+            sides[home_side] = (
+                offense,
+                defense,
+                float(rows.home[r[0]]),
+                float(rows.possessions[r].sum()),
+                float(rows.points[r].sum()),
+            )
+        if len(sides) < 2:
+            continue
+        (ho, hd, hh, hp, hpts), (ao, ad, ah, ap, apts) = sides[True], sides[False]
+        base, edge = b[design.baseline], b[design.home]
+        home_rate = base + hh * edge + ho - ad
+        away_rate = base + ah * edge + ao - hd
+        found.append(g)
+        predicted.append(hp * home_rate - ap * away_rate)
+        actual.append(hpts - apts)
+    return np.array(found, object), np.array(predicted), np.array(actual)
 
 
 # How a team's available net (`_available`) values a player who might miss:
