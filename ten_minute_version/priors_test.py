@@ -10,7 +10,12 @@ from .ratings import Design, Rows
 def _line(
     game_id: str, player: str, minutes: float, points: float, position: str = "G"
 ) -> BoxLine:
-    stats = {stat: 0.0 for stat in STATS} | {"minutes": minutes, "points": points}
+    # every point a free throw, so the line adds up (`box_profile` reads points
+    # as the makes do)
+    made = {"ftm": points, "fta": points}
+    stats = (
+        {stat: 0.0 for stat in STATS} | made | {"minutes": minutes, "points": points}
+    )
     return BoxLine(game_id, "t", player, True, position, stats)
 
 
@@ -111,3 +116,17 @@ def test_a_box_model_learned_on_one_season_rates_another(tmp_path):
     offense = [prior[design.player_column(i, "offense")] for i in range(len(players))]
     assert offense[0] == max(offense)
     assert prior[design.player_column(players.index("q5"), "offense")] == 0
+
+
+def test_points_are_what_the_makes_add_up_to():
+    def line(player: str, points: float) -> BoxLine:
+        made = {"fgm": 5.0, "fga": 10.0, "tpm": 1.0, "tpa": 3.0, "ftm": 2.0, "fta": 2.0}
+        stats = (
+            {stat: 0.0 for stat in STATS} | made | {"minutes": 30.0, "points": points}
+        )
+        return BoxLine("g1", "t", player, True, "G", stats)
+
+    # 2 * 5 + 1 + 2 = 13; a line that says 20 is read as 13
+    profile = box_profile([line("right", 13), line("wrong", 20)], {"g1"})
+    right, wrong = profile.features
+    assert (right == wrong).all()

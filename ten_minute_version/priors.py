@@ -66,6 +66,17 @@ class BoxProfile:
     minutes: np.ndarray
 
 
+def _consistent(stats: Mapping[str, float], stat: str) -> float:
+    """`stat` of a line, but points as its makes add up to. Points are exactly
+    two a field goal, one more a three and one a free throw, so `BoxModel`
+    weighs points against the makes with large coefficients of opposite sign,
+    and a line ESPN got wrong is read far off: womens 2026, Drexel's Molly
+    Rullo's lines say 99 points to 85 by her makes, and read as -27 per 100."""
+    if stat == "points":
+        return 2 * stats["fgm"] + stats["tpm"] + stats["ftm"]
+    return stats[stat]
+
+
 def box_profile(lines: Iterable[BoxLine], games: set[str]) -> BoxProfile:
     totals: dict[str, dict[str, float]] = {}
     for line in lines:
@@ -73,7 +84,7 @@ def box_profile(lines: Iterable[BoxLine], games: set[str]) -> BoxProfile:
             continue
         seen = totals.setdefault(line.athlete_id, {stat: 0.0 for stat in STATS})
         for stat in STATS:
-            seen[stat] += line.stats[stat]
+            seen[stat] += _consistent(line.stats, stat)
         seen["games"] = seen.get("games", 0.0) + 1
         seen["started"] = seen.get("started", 0.0) + line.starter
         seen[f"position_{line.position}"] = (
