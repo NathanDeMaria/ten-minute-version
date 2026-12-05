@@ -1907,6 +1907,7 @@ def _chain_fits(
     resume: Carried | None = None,
     carried: Callable[[Carried], None] | None = None,
     box_tables: str | None = None,
+    box_release: str | None = None,
 ) -> Iterator[_WeekFit]:
     """
     The chain (`ten_minute_version.chain`), fitted week by week: every
@@ -1922,11 +1923,16 @@ def _chain_fits(
     weeks have been yielded -- the two are how `team_ratings` checkpoints.
     With `settings.box_state`, each fit's box-score prior comes from the
     players' box-rate states (`box_state`) on the season's box_lines.parquet
-    under `box_tables` (`tables` unless given), not the cache's.
+    under `box_tables` (`tables` unless given), not the cache's, through the
+    box-score regression at `box_release` (the shipped one unless given).
     """
     ratings = _rating_tables(league, tables)
     _needed(ratings, range(first, last), "season_ratings.parquet", "season_ratings")
-    box_model = BoxModel.load(league) if settings.box_state else None
+    box_model = (
+        BoxModel.load(league, Path(box_release) if box_release else None)
+        if settings.box_state
+        else None
+    )
     box_carried: BoxState | None = None
     box_population: BoxPopulation | None = None
     found = read_recruits(recruits, league)
@@ -2087,6 +2093,7 @@ def chain(
     settings: Mapping | None = None,
     score: str = "lineups",
     box_tables: str | None = None,
+    box_release: str | None = None,
 ):
     """
     Chained ratings (`ten_minute_version.chain`), tested week by week: in
@@ -2181,6 +2188,7 @@ def chain(
         carry_home=carry_home,
         at_end=write_table if write_ratings and variant != "baseline" else None,
         box_tables=box_tables,
+        box_release=box_release,
     ):
         if fit.season != current:
             if current is not None:
@@ -2201,26 +2209,30 @@ def chain(
     if current is not None:
         season_done(current)
     tag = (
-        variant
-        if variant == "baseline"
-        else (
-            f"chain-box{box_sd:g}-drift{drift_sd:g}-week{week_drift_sd:g}"
-            + f"-gap{gap}-team{team_penalty:g}"
-            + ("" if grow else "-nogrow")
-            + (f"-flat{flat_sd:g}" if flat_sd else "")
-            + (f"-program{program:g}" if program else "")
-            + (f"-outside{outside_sd:g}" if outside_sd != 10.0 else "")
-            + f"-role{chosen.role_offense:g},{chosen.role_defense:g}"
-            + ("-at-end" if chosen.role_at_end else "")
-            + ("" if carry_home else "-nohome")
-            + (
-                f"-conference{chosen.conference_penalty:g}"
-                if chosen.conference_penalty
-                else ""
+        (
+            variant
+            if variant == "baseline"
+            else (
+                f"chain-box{box_sd:g}-drift{drift_sd:g}-week{week_drift_sd:g}"
+                + f"-gap{gap}-team{team_penalty:g}"
+                + ("" if grow else "-nogrow")
+                + (f"-flat{flat_sd:g}" if flat_sd else "")
+                + (f"-program{program:g}" if program else "")
+                + (f"-outside{outside_sd:g}" if outside_sd != 10.0 else "")
+                + f"-role{chosen.role_offense:g},{chosen.role_defense:g}"
+                + ("-at-end" if chosen.role_at_end else "")
+                + ("" if carry_home else "-nohome")
+                + (
+                    f"-conference{chosen.conference_penalty:g}"
+                    if chosen.conference_penalty
+                    else ""
+                )
+                + "".join(f"-{k}{v:g}" for k, v in sorted(overrides.items()))
             )
-            + "".join(f"-{k}{v:g}" for k, v in sorted(overrides.items()))
         )
-    ) + ("-shares" if score == "shares" else "")
+        + ("-shares" if score == "shares" else "")
+        + (f"-{Path(box_release).stem}" if box_release else "")
+    )
     path = Path(cache) / f"{league}-{tag}-errors.parquet"
     pq.write_table(pa.Table.from_pylist(errors), path)
     print(f"wrote {path}")
