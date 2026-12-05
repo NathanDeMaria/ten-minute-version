@@ -2004,6 +2004,8 @@ def chain(
     role_at_end: bool = False,
     carry_home: bool = True,
     conference_penalty: float | None = None,
+    carry_shrink: float = 0.0,
+    newcomer_shift: float = 0.0,
     write_ratings: bool = True,
     recruits: str = "./recruits",
     tables: str = "./stints",
@@ -2040,6 +2042,8 @@ def chain(
         program=program,
         outside_sd=outside_sd,
         role_at_end=role_at_end,
+        carry_shrink=carry_shrink,
+        newcomer_shift=newcomer_shift,
     )
     if conference_penalty is not None:
         settings = dataclasses.replace(settings, conference_penalty=conference_penalty)

@@ -194,6 +194,11 @@ class ChainSettings:
     # season-end fit, the one carried, moves too; leaving it out measured the
     # same, as each season's own box scores move a returner again.
     credit_box: float = 0.0
+    # A returner's carried mean, shrunk by this fraction toward 0 (his team's
+    # level) each season since he was rated; 0 keeps it as carried.
+    carry_shrink: float = 0.0
+    # Added to every newcomer's prior mean, per side, per 100.
+    newcomer_shift: float = 0.0
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -469,11 +474,16 @@ def chained_priors(
             step = (grown or {}).get(min(state.seasons, 3), (0.0, 0.0))
             if not settings.development or generic:
                 step = (0.0, 0.0)
-            mean[o], mean[d] = state.offense + step[0], state.defense + step[1]
+            keep = (1 - settings.carry_shrink) ** gap if not generic else 1.0
+            mean[o] = keep * state.offense + step[0]
+            mean[d] = keep * state.defense + step[1]
             var[o] = state.var_offense + drift * gap
             var[d] = state.var_defense + drift * gap
         else:
             (mean[o], var[o]), (mean[d], var[d]) = newcomer(p, season)
+            if not generic:
+                mean[o] += settings.newcomer_shift / 100
+                mean[d] += settings.newcomer_shift / 100
         if generic:
             var[o] += (settings.generic_sd / 100) ** 2
             var[d] += (settings.generic_sd / 100) ** 2
