@@ -199,6 +199,8 @@ class ChainSettings:
     carry_shrink: float = 0.0
     # Added to every newcomer's prior mean, per side, per 100.
     newcomer_shift: float = 0.0
+    # Added to a ranked recruit's newcomer prior mean, per side, per 100.
+    ranked_shift: float = 0.0
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out

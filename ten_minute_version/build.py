@@ -1903,9 +1903,14 @@ def _chain_fits(
 
     def newcomer(p: str, season: int):
         r = found.get(p)
-        return newcomer_prior_.side("offense", r, season), newcomer_prior_.side(
-            "defense", r, season
+        (mo, vo), (md, vd) = (
+            newcomer_prior_.side("offense", r, season),
+            newcomer_prior_.side("defense", r, season),
         )
+        if recruit_features(r, season)[0]:
+            mo += settings.ranked_shift / 100
+            md += settings.ranked_shift / 100
+        return (mo, vo), (md, vd)
 
     states: dict[str, PlayerState] = dict(resume.states) if resume else {}
     last_end = resume.last_end if resume else SeasonEnd()
@@ -2006,6 +2011,7 @@ def chain(
     conference_penalty: float | None = None,
     carry_shrink: float = 0.0,
     newcomer_shift: float = 0.0,
+    ranked_shift: float = 0.0,
     write_ratings: bool = True,
     recruits: str = "./recruits",
     tables: str = "./stints",
@@ -2044,6 +2050,7 @@ def chain(
         role_at_end=role_at_end,
         carry_shrink=carry_shrink,
         newcomer_shift=newcomer_shift,
+        ranked_shift=ranked_shift,
     )
     if conference_penalty is not None:
         settings = dataclasses.replace(settings, conference_penalty=conference_penalty)
@@ -2589,9 +2596,14 @@ def live(
 
     def newcomer(p: str, season: int):
         r = found.get(p)
-        return newcomer_prior_.side("offense", r, season), newcomer_prior_.side(
-            "defense", r, season
+        (mo, vo), (md, vd) = (
+            newcomer_prior_.side("offense", r, season),
+            newcomer_prior_.side("defense", r, season),
         )
+        if recruit_features(r, season)[0]:
+            mo += settings.ranked_shift / 100
+            md += settings.ranked_shift / 100
+        return (mo, vo), (md, vd)
 
     settings = league_settings(league)
     played: dict[str, dict[str, float]] = {}
