@@ -5,6 +5,7 @@ import pyarrow as pa
 import pytest
 
 from .chain import (
+    CREDIT,
     ROLE,
     ChainSettings,
     PlayerState,
@@ -395,3 +396,30 @@ def test_league_settings_has_each_leagues_role_slopes_and_keeps_them_weekly():
     assert not mens.role_at_end
     changed = league_settings("womens", gap=3)
     assert changed.gap == 3 and changed.role_offense == ROLE["womens"][0]
+
+
+def test_league_settings_has_each_leagues_credit():
+    for league in ("mens", "womens"):
+        assert league_settings(league).credit_box == CREDIT[league] > 0
+    assert league_settings("mens", credit_box=0.0).credit_box == 0
+
+
+def test_credit_box_moves_the_priors_by_its_share_of_box_shift_weekly_and_at_end():
+    rows, design = _design()
+    box = np.zeros(design.columns)
+    for k, p in enumerate(design.players):
+        box[design.player_column(k, "offense")] = 0.01 * k
+        box[design.player_column(k, "defense")] = -0.005 * k
+    has_box = np.ones(len(design.players), bool)
+    shares = possession_shares(design, rows.possessions.astype(float))
+    expected = 0.5 * box_shift(shares, box, has_box)
+    assert np.abs(expected).max() > 0
+    columns = 2 * len(design.players)
+    for end in (False, True):
+        args = (design, 2024, {}, _newcomer, box, has_box)
+        without, _ = chained_priors(*args, SETTINGS, end=end, shares=shares)
+        moved, _ = chained_priors(
+            *args, replace(SETTINGS, credit_box=0.5), end=end, shares=shares
+        )
+        assert moved[:columns] - without[:columns] == pytest.approx(expected)
+        assert np.array_equal(moved[columns:], without[columns:])
