@@ -194,6 +194,9 @@ class ChainSettings:
     # season-end fit, the one carried, moves too; leaving it out measured the
     # same, as each season's own box scores move a returner again.
     credit_box: float = 0.0
+    # The defensive side's own `credit_box`, if not None; None uses
+    # `credit_box` for both.
+    credit_defense: float | None = None
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -489,8 +492,15 @@ def chained_priors(
             below = role_shift(shares, settings)
             mean[0 : 2 * players : 2] += settings.role_offense / 100 * below
             mean[1 : 2 * players : 2] += settings.role_defense / 100 * below
-    if shares is not None and settings.credit_box:
-        mean[: 2 * players] += settings.credit_box * box_shift(shares, box, has_box)
+    defense = (
+        settings.credit_box
+        if settings.credit_defense is None
+        else settings.credit_defense
+    )
+    if shares is not None and (settings.credit_box or defense):
+        shift = box_shift(shares, box, has_box)
+        mean[0 : 2 * players : 2] += settings.credit_box * shift[0::2]
+        mean[1 : 2 * players : 2] += defense * shift[1::2]
     pen[: 2 * players] = settings.sigma**2 / var
     return mean, pen
 

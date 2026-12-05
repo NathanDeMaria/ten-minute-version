@@ -1937,7 +1937,10 @@ def _chain_fits(
                 end,
                 outside,
                 shares=possession_shares(design, weight)
-                if settings.role_offense or settings.role_defense or settings.credit_box
+                if settings.role_offense
+                or settings.role_defense
+                or settings.credit_box
+                or settings.credit_defense
                 else None,
             )
 
