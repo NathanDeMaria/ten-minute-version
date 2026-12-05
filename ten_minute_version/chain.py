@@ -190,10 +190,10 @@ class ChainSettings:
     # The fit leaves a team's regulars' credit among them and its column
     # (they're on the floor together), short of what they're worth when one
     # is out or moves on. Nothing for a player who hasn't played yet, or at
-    # 0 (the default). `credit_at_end`: the season-end fit, the one carried,
-    # moves its priors too, so a returner or a transfer carries it.
+    # 0 (the default: `league_settings` has each league's, `CREDIT`). The
+    # season-end fit, the one carried, moves too; leaving it out measured the
+    # same, as each season's own box scores move a returner again.
     credit_box: float = 0.0
-    credit_at_end: bool = True
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -213,15 +213,34 @@ ROLE = {"mens": (1.3, 0.35), "womens": (1.5, 0.9)}
 # ones gain more in 2014-2017 and give some back after.
 CONFERENCE = {"mens": 3000.0, "womens": 3000.0}
 
+# Each league's `credit_box`. Team-ratings backfills, 2014-2025, through
+# Cassandra's glicko_players at its published fit, Brier change paired by
+# game against neither this nor `build.ABSENT`'s box value (e-4):
+#
+#     credit_box   ABSENT     womens          mens
+#     0            yes        -0.93 +- 0.20   -0.42 +- 0.16
+#     0.25         no         -1.10 +- 0.23   -0.56 +- 0.18
+#     0.5          no         -1.38 +- 0.46   -0.58 +- 0.36
+#     0.5          yes        -1.70 +- 0.55   -0.99 +- 0.36
+#     1.0          no         +0.49 +- 0.91   +0.99 +- 0.72
+#
+# 0.5 with ABSENT against ABSENT alone: womens -0.77 +- 0.44 (9 of 12
+# seasons), mens -0.57 +- 0.31 (9 of 12); together about -0.65 +- 0.25.
+# Scored from the ratings themselves, womens 0.5 is -3.87e-4 (12 of 12
+# seasons), mostly early in the season: Cassandra's absence_weight already
+# covers much of it, and refit it falls from 13.2 to 8.3. 2.0 is far worse.
+CREDIT = {"mens": 0.5, "womens": 0.5}
+
 
 def league_settings(league: str, **changes) -> ChainSettings:
     """The chain's settings for `league`: the defaults, its `ROLE` slopes,
-    its `CONFERENCE` penalty, and `changes`."""
+    its `CONFERENCE` penalty, its `CREDIT`, and `changes`."""
     offense, defense = ROLE[league]
     found = ChainSettings(
         role_offense=offense,
         role_defense=defense,
         conference_penalty=CONFERENCE[league],
+        credit_box=CREDIT[league],
     )
     return replace(found, **changes)
 
@@ -471,8 +490,7 @@ def chained_priors(
             mean[0 : 2 * players : 2] += settings.role_offense / 100 * below
             mean[1 : 2 * players : 2] += settings.role_defense / 100 * below
     if shares is not None and settings.credit_box:
-        if not end or settings.credit_at_end:
-            mean[: 2 * players] += settings.credit_box * box_shift(shares, box, has_box)
+        mean[: 2 * players] += settings.credit_box * box_shift(shares, box, has_box)
     pen[: 2 * players] = settings.sigma**2 / var
     return mean, pen
 
