@@ -46,8 +46,17 @@ from ten_minute_version.box_scores import (
     game_date,
     parse_box_lines,
     read_box_lines,
+    season_lines,
     season_minutes,
 )
+from ten_minute_version.box_state import (
+    BoxPopulation,
+    BoxState,
+    box_values,
+    fit_population,
+    read_season_lines,
+)
+from ten_minute_version.box_state import update as box_update
 from ten_minute_version.carryover import (
     GameTerms,
     Result,
@@ -858,6 +867,21 @@ def minutes(
     directory.mkdir(parents=True, exist_ok=True)
     pq.write_table(table, directory / "minutes.parquet", compression="zstd")
     print(f"{table.num_rows} player-teams")
+
+
+def box_lines(
+    league: str, season: int, summaries: str = "./summaries", tables: str = "./stints"
+):
+    """
+    Every box line of a season, dated (`box_scores.season_lines`):
+    `box_lines.parquet` next to the season's tables. The chain's box evidence
+    at any cut is read from it rather than from the summaries.
+    """
+    table = season_lines(summaries, league, season)
+    directory = Path(tables) / f"league={league}" / f"season={season}"
+    directory.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, directory / "box_lines.parquet", compression="zstd")
+    print(f"{league} {season}: {table.num_rows} box lines")
 
 
 def _spells(league: str, tables: str) -> dict[int, list[Spell]]:
@@ -1882,6 +1906,7 @@ def _chain_fits(
     final: dict | None = None,
     resume: Carried | None = None,
     carried: Callable[[Carried], None] | None = None,
+    box_tables: str | None = None,
 ) -> Iterator[_WeekFit]:
     """
     The chain (`ten_minute_version.chain`), fitted week by week: every
@@ -1895,9 +1920,15 @@ def _chain_fits(
     the season it was carried from, as if the seasons before had been fitted;
     `carried`, if given, sees what each season but the last carries, once its
     weeks have been yielded -- the two are how `team_ratings` checkpoints.
+    With `settings.box_state`, each fit's box-score prior comes from the
+    players' box-rate states (`box_state`) on the season's box_lines.parquet
+    under `box_tables` (`tables` unless given), not the cache's.
     """
     ratings = _rating_tables(league, tables)
     _needed(ratings, range(first, last), "season_ratings.parquet", "season_ratings")
+    box_model = BoxModel.load(league) if settings.box_state else None
+    box_carried: BoxState | None = None
+    box_population: BoxPopulation | None = None
     found = read_recruits(recruits, league)
     newcomer_prior_ = NewcomerPrior.load(league)
 
@@ -1918,9 +1949,42 @@ def _chain_fits(
         grown = development_before(ratings, season)
 
         outside = _outside_teams(tables, league, season)
+        players = len(design.players)
+        lines = (
+            read_season_lines(box_tables or tables, league, season)
+            if box_model is not None
+            else None
+        )
+        if lines is not None and box_population is None:
+            box_population = fit_population(lines.totals(set(lines.game)))
+
+        def box_of(games: set[str]):
+            """The box-score prior from the box-rate states on `games`: (box,
+            has, the variance its rates leave, totals, posterior)."""
+            assert lines is not None and box_model is not None
+            assert box_population is not None
+            totals = lines.totals(games)
+            m, c = box_update(totals, box_population, box_carried, settings.box_rho)
+            values, var = box_values(box_model, totals, m, c)
+            at = {a: j for j, a in enumerate(totals.athletes)}
+            box = np.zeros(design.columns)
+            extra = np.zeros(2 * players)
+            has = np.zeros(players, bool)
+            for i, p in enumerate(design.players):
+                j = at.get(p)
+                if j is None or totals.minutes[j] <= 0:
+                    continue
+                box[2 * i : 2 * i + 2] = values[j]
+                extra[2 * i : 2 * i + 2] = settings.box_noise * var[j]
+                has[i] = True
+            return box, has, extra, totals, m, c
 
         def priors_for(
-            box: np.ndarray, has: np.ndarray, weight: np.ndarray, end: bool = False
+            box: np.ndarray,
+            has: np.ndarray,
+            weight: np.ndarray,
+            end: bool = False,
+            extra: np.ndarray | None = None,
         ):
             if baseline:
                 return baseline_priors(design, box)
@@ -1937,8 +2001,12 @@ def _chain_fits(
                 end,
                 outside,
                 shares=possession_shares(design, weight)
-                if settings.role_offense or settings.role_defense or settings.credit_box
+                if settings.role_offense
+                or settings.role_defense
+                or settings.credit_box
+                or settings.box_exposure
                 else None,
+                box_extra=extra,
             )
 
         if season > first:
@@ -1948,9 +2016,10 @@ def _chain_fits(
             normal, before = None, np.zeros(len(rows), bool)
             for k, week in enumerate(data["weeks"][: weeks + 1]):
                 train = np.array([g in week["train"] for g in rows.game_id])
-                mean, pen = priors_for(
-                    week["box"], week["has_box"], rows.possessions * train
-                )
+                box, has, extra = week["box"], week["has_box"], None
+                if lines is not None:
+                    box, has, extra, *_ = box_of(set(week["train"]))
+                mean, pen = priors_for(box, has, rows.possessions * train, extra=extra)
                 added = weighted_gram(design, rows.possessions * (train & ~before))
                 normal = added if normal is None else normal + added
                 before = train
@@ -1965,7 +2034,14 @@ def _chain_fits(
                 )
                 yield _WeekFit(season, k, train, b, data, pen)
         w = rows.possessions.astype(float)
-        mean, pen = priors_for(data["box"], data["has_box"], w, end=True)
+        box, has, extra = data["box"], data["has_box"], None
+        if lines is not None:
+            box, has, extra, totals, m, c = box_of(set(rows.game_id))
+            kept = dict(box_carried.players) if box_carried is not None else {}
+            kept.update({a: (m[j], c[j]) for j, a in enumerate(totals.athletes)})
+            box_population = fit_population(totals)
+            box_carried = BoxState(box_population, kept)
+        mean, pen = priors_for(box, has, w, end=True, extra=extra)
         b = solve(design, data["y"], w, pen, prior=mean)
         last_end = SeasonEnd.of(design, b)
         if not carry_home:
@@ -2010,6 +2086,7 @@ def chain(
     cache: str = CHAIN_WEEKS,
     settings: Mapping | None = None,
     score: str = "lineups",
+    box_tables: str | None = None,
 ):
     """
     Chained ratings (`ten_minute_version.chain`), tested week by week: in
@@ -2103,6 +2180,7 @@ def chain(
         baseline=variant == "baseline",
         carry_home=carry_home,
         at_end=write_table if write_ratings and variant != "baseline" else None,
+        box_tables=box_tables,
     ):
         if fit.season != current:
             if current is not None:
@@ -3469,6 +3547,7 @@ COMMANDS = {
     "box_model": box_model,
     "recruit_model": recruit_model,
     "minutes": minutes,
+    "box_lines": box_lines,
     "preseasons": preseasons,
     "rosters": rosters,
     "project": project,

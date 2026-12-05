@@ -210,6 +210,14 @@ class ChainSettings:
     # possessions on the floor so far), so a few games' box score counts for
     # less than a season's; 0 gives every box score `box_sd`.
     box_exposure: float = 0.0
+    # The box-score prior from each player's box-rate state (`box_state`):
+    # his rates' posterior from Poisson noise over his minutes, linked across
+    # rates and carried from last season at `box_rho`, in place of rates
+    # steadied 40 minutes toward the league's; its width `box_sd`'s plus
+    # `box_noise` times what the rates' posterior leaves in the value.
+    box_state: bool = False
+    box_rho: float = 0.9
+    box_noise: float = 1.0
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -443,6 +451,7 @@ def chained_priors(
     end: bool = False,
     outside: Collection[str] = frozenset(),
     shares: Shares | None = None,
+    box_extra: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """(prior mean, penalty) for every column of `design` in `season`: see
     the module's docstring. `box` is the box-score prior from the games so
@@ -455,7 +464,9 @@ def chained_priors(
     the weekly fits' by `week_drift_sd`. A team in `outside` (from outside
     Division I) has its column at `outside_sd`, if set. `shares`, if given,
     are the players' shares of their teams' possessions so far
-    (`possession_shares`), to move their means by (`ChainSettings.role_*`)."""
+    (`possession_shares`), to move their means by (`ChainSettings.role_*`).
+    `box_extra`, if given, adds to each player column's box-score variance
+    (`box_state.box_values`)."""
     players = len(design.players)
     pen = penalties(design, player=1000.0, team=settings.team_penalty)
     mean = np.zeros(design.columns)
@@ -515,9 +526,10 @@ def chained_priors(
                     1 + settings.box_exposure / max(shares.possessions[i], 1.0)
                 )
             for c in (o, d):
-                weight = 1 / var[c] + 1 / seen_var
+                seen = seen_var + (box_extra[c] if box_extra is not None else 0.0)
+                weight = 1 / var[c] + 1 / seen
                 mean[c] = (
-                    mean[c] / var[c] + settings.box_scale * box[c] / seen_var
+                    mean[c] / var[c] + settings.box_scale * box[c] / seen
                 ) / weight
                 var[c] = 1 / weight
     if shares is not None and (settings.role_offense or settings.role_defense):

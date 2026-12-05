@@ -79,6 +79,58 @@ def parse_box_lines(game_id: str, summary: Mapping[str, Any]) -> Iterator[BoxLin
                 )
 
 
+LINES_SCHEMA = pa.schema(
+    [
+        pa.field("game_id", pa.string(), nullable=False),
+        pa.field("date", pa.date32()),
+        pa.field("team_id", pa.string(), nullable=False),
+        pa.field("athlete_id", pa.string(), nullable=False),
+        pa.field("starter", pa.bool_(), nullable=False),
+        pa.field("position", pa.string()),
+        *(pa.field(stat, pa.float32(), nullable=False) for stat in STATS),
+    ]
+)
+
+
+def season_lines(root: str | Path, league: str, season: int) -> pa.Table:
+    """Every box line of a season's summaries, dated, one row each
+    (`LINES_SCHEMA`): the raw layer, so what's derived from box scores --
+    a season-to-date profile at any cut -- needn't read the summaries
+    again."""
+    rows = []
+    for game_id, summary in read_summaries(root, league, season):
+        day = game_date(summary)
+        for line in parse_box_lines(game_id, summary):
+            rows.append(
+                {
+                    "game_id": line.game_id,
+                    "date": day,
+                    "team_id": line.team_id,
+                    "athlete_id": line.athlete_id,
+                    "starter": line.starter,
+                    "position": line.position,
+                    **{stat: line.stats[stat] for stat in STATS},
+                }
+            )
+    return pa.Table.from_pylist(rows, schema=LINES_SCHEMA)
+
+
+def lines_from_table(table: pa.Table) -> list[BoxLine]:
+    """`season_lines`' rows back as `BoxLine`s, for `priors.box_profile`."""
+    t = table.to_pydict()
+    return [
+        BoxLine(
+            game_id=t["game_id"][i],
+            team_id=t["team_id"][i],
+            athlete_id=t["athlete_id"][i],
+            starter=t["starter"][i],
+            position=t["position"][i],
+            stats={stat: float(t[stat][i]) for stat in STATS},
+        )
+        for i in range(table.num_rows)
+    ]
+
+
 MINUTES_SCHEMA = pa.schema(
     [
         pa.field("athlete_id", pa.string(), nullable=False),
