@@ -44,6 +44,7 @@ from ten_minute_version.availability import (
 from ten_minute_version.box_scores import (
     BoxLine,
     game_date,
+    lines_from_table,
     parse_box_lines,
     read_box_lines,
     season_lines,
@@ -1935,6 +1936,14 @@ def _chain_fits(
     )
     box_carried: BoxState | None = None
     box_population: BoxPopulation | None = None
+    # Without the box state, `box_release` re-reads the box-score prior the
+    # cache's way -- rates steadied toward the league's -- from the season's
+    # box lines, through another regression.
+    release = (
+        BoxModel.load(league, Path(box_release))
+        if box_release and not settings.box_state
+        else None
+    )
     found = read_recruits(recruits, league)
     newcomer_prior_ = NewcomerPrior.load(league)
 
@@ -1963,6 +1972,29 @@ def _chain_fits(
         )
         if lines is not None and box_population is None:
             box_population = fit_population(lines.totals(set(lines.game)))
+        raw = (
+            lines_from_table(
+                pq.read_table(
+                    Path(box_tables or tables)
+                    / f"league={league}"
+                    / f"season={season}"
+                    / "box_lines.parquet"
+                )
+            )
+            if release is not None
+            else None
+        )
+
+        def release_box(games: set[str]) -> tuple[np.ndarray, np.ndarray]:
+            """The cache's box-score prior on `games`, through `release`."""
+            assert release is not None and raw is not None
+            if not games:
+                return np.zeros(design.columns), np.zeros(players, bool)
+            profile = box_profile(raw, games)
+            seen = set(profile.players)
+            return release.prior(design, profile), np.array(
+                [p in seen for p in design.players]
+            )
 
         def box_of(games: set[str]):
             """The box-score prior from the box-rate states on `games`: (box,
@@ -2025,6 +2057,8 @@ def _chain_fits(
                 box, has, extra = week["box"], week["has_box"], None
                 if lines is not None:
                     box, has, extra, *_ = box_of(set(week["train"]))
+                elif release is not None:
+                    box, has = release_box(set(week["train"]))
                 mean, pen = priors_for(box, has, rows.possessions * train, extra=extra)
                 added = weighted_gram(design, rows.possessions * (train & ~before))
                 normal = added if normal is None else normal + added
@@ -2047,6 +2081,8 @@ def _chain_fits(
             kept.update({a: (m[j], c[j]) for j, a in enumerate(totals.athletes)})
             box_population = fit_population(totals)
             box_carried = BoxState(box_population, kept)
+        elif release is not None:
+            box, has = release_box(set(rows.game_id))
         mean, pen = priors_for(box, has, w, end=True, extra=extra)
         b = solve(design, data["y"], w, pen, prior=mean)
         last_end = SeasonEnd.of(design, b)
