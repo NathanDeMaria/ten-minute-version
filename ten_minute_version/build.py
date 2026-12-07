@@ -2043,6 +2043,7 @@ def _chain_fits(
                 or settings.role_defense
                 or settings.credit_box
                 or settings.box_exposure
+                or settings.box_centered
                 else None,
                 box_extra=extra,
             )

@@ -218,6 +218,12 @@ class ChainSettings:
     box_state: bool = False
     box_rho: float = 0.9
     box_noise: float = 1.0
+    # The box-score prior measured against the player's teammates: his box
+    # value less his team's share-weighted average of it, before it's
+    # combined with what's carried, so the box says who has a team's credit
+    # and its level is left to the stints and the team's column. A box score
+    # from a player not yet on a team's floor counts for nothing.
+    box_centered: bool = False
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -485,6 +491,10 @@ def chained_priors(
             for side in ("offense", "defense"):
                 pen[design.team_column(j, side)] = settings.conference_penalty
     var = np.zeros(2 * players)
+    if settings.box_centered and shares is not None:
+        box = box.copy()
+        box[: 2 * players] = box_shift(shares, box, has_box)
+        has_box = has_box[:players] & (shares.team >= 0)
     box_var = (settings.box_sd / 100) ** 2
     drift = ((settings.drift_sd if end else settings.week_drift_sd) / 100) ** 2
     for i, p in enumerate(design.players):
