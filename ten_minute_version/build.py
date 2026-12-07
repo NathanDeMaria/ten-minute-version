@@ -1955,6 +1955,12 @@ def _chain_fits(
 
     states: dict[str, PlayerState] = dict(resume.states) if resume else {}
     last_end = resume.last_end if resume else SeasonEnd()
+    # each player's box value and main team at his last season's end, for
+    # `credit_history` and `transfer_*` (experiments)
+    wants_history = settings.credit_history > 0
+    wants_moves = settings.transfer_rho != 1.0 or settings.transfer_sd > 0
+    end_box: dict[str, tuple[float, float]] = {}
+    end_team: dict[str, str] = {}
     for season in range((resume.season + 1) if resume else first, last + 1):
         data = _load_chain_cache(cache, league, season)
         assert data is not None, f"no chain_weeks cache for {league} {season}"
@@ -1965,6 +1971,25 @@ def _chain_fits(
 
         outside = _outside_teams(tables, league, season)
         players = len(design.players)
+        last_box = None
+        if wants_history:
+            last_box = np.full(2 * players, np.nan)
+            for i, p in enumerate(design.players):
+                if p in end_box:
+                    last_box[2 * i], last_box[2 * i + 1] = end_box[p]
+        moved = None
+        if wants_moves:
+            # the team a player plays for most this season, roster known as
+            # `team_ratings`' week-0 projection knows it
+            now = possession_shares(design, rows.possessions.astype(float))
+            moved = np.array(
+                [
+                    now.team[i] >= 0
+                    and p in end_team
+                    and design.teams[now.team[i]] != end_team[p]
+                    for i, p in enumerate(design.players)
+                ]
+            )
         lines = (
             read_season_lines(box_tables or tables, league, season)
             if box_model is not None
@@ -2046,6 +2071,8 @@ def _chain_fits(
                 or settings.box_centered
                 else None,
                 box_extra=extra,
+                last_box=last_box,
+                moved=moved,
             )
 
         if season > first:
@@ -2086,6 +2113,13 @@ def _chain_fits(
             box, has = release_box(set(rows.game_id))
         mean, pen = priors_for(box, has, w, end=True, extra=extra)
         b = solve(design, data["y"], w, pen, prior=mean)
+        if wants_history or wants_moves:
+            ended = possession_shares(design, w)
+            for i, p in enumerate(design.players):
+                if has[i]:
+                    end_box[p] = (float(box[2 * i]), float(box[2 * i + 1]))
+                if ended.team[i] >= 0:
+                    end_team[p] = design.teams[ended.team[i]]
         last_end = SeasonEnd.of(design, b)
         if not carry_home:
             last_end = SeasonEnd(teams=last_end.teams)

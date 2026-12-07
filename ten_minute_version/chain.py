@@ -224,6 +224,19 @@ class ChainSettings:
     # and its level is left to the stints and the team's column. A box score
     # from a player not yet on a team's floor counts for nothing.
     box_centered: bool = False
+    # `credit_box`'s shift by how much of a season each box score is: each
+    # player's box value times possessions / (possessions + this) before it's
+    # measured against his team's, so a few games' box score moves him less.
+    # 0 is every box score in full.
+    credit_exposure: float = 0.0
+    # For a returner, `credit_box`'s box value this much last season's end
+    # box value and the rest this season's: his box history in the shift.
+    credit_history: float = 0.0
+    # A returner on a new team (`moved`): his carried own columns kept at
+    # this (the rest pulled to his new team's level), and widened by
+    # `transfer_sd` per 100 a side.
+    transfer_rho: float = 1.0
+    transfer_sd: float = 0.0
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -458,6 +471,8 @@ def chained_priors(
     outside: Collection[str] = frozenset(),
     shares: Shares | None = None,
     box_extra: np.ndarray | None = None,
+    last_box: np.ndarray | None = None,
+    moved: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """(prior mean, penalty) for every column of `design` in `season`: see
     the module's docstring. `box` is the box-score prior from the games so
@@ -472,7 +487,9 @@ def chained_priors(
     are the players' shares of their teams' possessions so far
     (`possession_shares`), to move their means by (`ChainSettings.role_*`).
     `box_extra`, if given, adds to each player column's box-score variance
-    (`box_state.box_values`)."""
+    (`box_state.box_values`). `last_box` is each player column's box value
+    at last season's end (NaN for none), for `credit_history`; `moved` which
+    players are on another team than last season's, for `transfer_*`."""
     players = len(design.players)
     pen = penalties(design, player=1000.0, team=settings.team_penalty)
     mean = np.zeros(design.columns)
@@ -509,6 +526,9 @@ def chained_priors(
             if not settings.development or generic:
                 step = (0.0, 0.0)
             keep = 1.0 if generic else settings.carry_rho**gap
+            mover = moved is not None and bool(moved[i]) and not generic
+            if mover:
+                keep *= settings.transfer_rho
             mean[o] = keep * state.offense + step[0]
             mean[d] = keep * state.defense + step[1]
             if settings.carry_sd > 0 and not generic:
@@ -518,6 +538,9 @@ def chained_priors(
             else:
                 var[o] = state.var_offense + drift * gap
                 var[d] = state.var_defense + drift * gap
+            if mover and settings.transfer_sd > 0:
+                var[o] += (settings.transfer_sd / 100) ** 2
+                var[d] += (settings.transfer_sd / 100) ** 2
         else:
             (mean[o], var[o]), (mean[d], var[d]) = newcomer(p, season)
         if generic:
@@ -548,9 +571,16 @@ def chained_priors(
             mean[0 : 2 * players : 2] += settings.role_offense / 100 * below
             mean[1 : 2 * players : 2] += settings.role_defense / 100 * below
     if shares is not None and settings.credit_box:
-        mean[: 2 * players] += settings.credit_box * box_shift(
-            shares, settings.box_scale * box, has_box
-        )
+        value = settings.box_scale * box[: 2 * players].copy()
+        if settings.credit_history > 0 and last_box is not None:
+            known = ~np.isnan(last_box)
+            value[known] = (1 - settings.credit_history) * value[
+                known
+            ] + settings.credit_history * last_box[known]
+        if settings.credit_exposure > 0 and shares.possessions is not None:
+            seen = np.maximum(shares.possessions, 0.0)
+            value *= np.repeat(seen / (seen + settings.credit_exposure), 2)
+        mean[: 2 * players] += settings.credit_box * box_shift(shares, value, has_box)
     pen[: 2 * players] = settings.sigma**2 / var
     return mean, pen
 
