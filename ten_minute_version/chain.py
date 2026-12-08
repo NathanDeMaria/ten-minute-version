@@ -245,6 +245,10 @@ class ChainSettings:
     # column ~0.7x).
     week_player_sd: float = 0.0
     week_mover_sd: float = 0.0
+    # Added to every returner's carried total, per 100, half to each side, on
+    # top of `development`: the average step learned from season ratings came
+    # out short of how far returners really moved to the season's end.
+    returner_shift: float = 0.0
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -537,8 +541,9 @@ def chained_priors(
             mover = moved is not None and bool(moved[i]) and not generic
             if mover:
                 keep *= settings.transfer_rho
-            mean[o] = keep * state.offense + step[0]
-            mean[d] = keep * state.defense + step[1]
+            bump = 0.0 if generic else settings.returner_shift / 200
+            mean[o] = keep * state.offense + step[0] + bump
+            mean[d] = keep * state.defense + step[1] + bump
             if settings.carry_sd > 0 and not generic:
                 stationary = (1 - keep**2) * (settings.carry_sd / 100) ** 2
                 var[o] = keep**2 * state.var_offense + stationary + drift * gap
