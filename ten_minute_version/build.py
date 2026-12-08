@@ -222,6 +222,7 @@ from ten_minute_version.team_ratings import (
     shrunk_pace,
     team_rating_rows,
     team_shares,
+    team_sides,
 )
 
 
@@ -2489,6 +2490,7 @@ def team_ratings(
     settings: Mapping | None = None,
     absent_own: float | None = None,
     absent_box: float | None = None,
+    hindsight: str | None = None,
 ):
     """
     Every team's rating as of each week's cut in every season after
@@ -2576,6 +2578,7 @@ def team_ratings(
         "weeks": weeks,
         "settings": dict(settings or {}),
         "absent": [absent_own, absent_box],
+        "hindsight": hindsight,
     }
     saved = _load_checkpoint(checkpoint, key)
     if saved is not None:
@@ -2585,9 +2588,32 @@ def team_ratings(
     def save(carried: Carried) -> None:
         _save_checkpoint(checkpoint, {**key, "carried": carried, "found": found})
 
+    # An experiment (claude/joint-state): `hindsight` "shares" rates each row's
+    # team at its players' shares over the whole season, as played; "quality"
+    # at its shares as of the row, through the season-end fit's columns;
+    # "both" both. `available` keeps the row's own shift for who might miss.
+    # The season-end fit has seen the games the rows predict: correct for each
+    # game's own pull downstream.
+    chosen = league_settings(league, **(settings or {}))
+    pending: list[tuple[dict, str, Mapping[str, float]]] = []
+
+    def rerate(row: dict, design: Design, b: np.ndarray, team: str, shares) -> None:
+        offense, defense = team_sides(design, b, team, shares, generic)
+        shift = row["available"] - row["net"]
+        row["offense"], row["defense"] = offense * 100, defense * 100
+        row["net"] = (offense + defense) * 100
+        row["available"] = row["net"] + shift
+
+    def at_end(season, data, b, pen, w):
+        for row, team, shares in pending:
+            rerate(row, data["design"], b, team, shares)
+        pending.clear()
+        return variances(data["design"], w, pen, chosen.sigma)
+
+    whole: dict = {}
     for fit in _chain_fits(
         league,
-        league_settings(league, **(settings or {})),
+        chosen,
         first,
         last,
         weeks,
@@ -2596,6 +2622,7 @@ def team_ratings(
         cache,
         resume=saved["carried"] if saved else None,
         carried=save if checkpoint else None,
+        at_end=at_end if hindsight in ("quality", "both") else None,
     ):
         if fit.week == 0:
             generic = division_generics(league, fit.season)
@@ -2610,6 +2637,7 @@ def team_ratings(
             day = fit.data["day"]
             season_games = SeasonGames.build(floor, day)
             row_day = np.array([day[g] for g in floor.rows.game_id], object)
+            whole = floor.shares(np.ones(len(floor.rows), bool))
         assert floor is not None and season_games is not None
         week = fit.data["weeks"][fit.week]
         cut = week["cut"]
@@ -2643,7 +2671,7 @@ def team_ratings(
             games = floor.games(train)
             typical = float(np.mean(list((pace or last_pace or {"": 68.0}).values())))
             observed = floor.shares(train)
-            found += team_rating_rows(
+            made = team_rating_rows(
                 league,
                 fit.season,
                 as_of,
@@ -2675,6 +2703,19 @@ def team_ratings(
                 ),
                 generic,
             )
+            if hindsight is not None:
+                for row, team in zip(made, teams):
+                    shares = team_shares(
+                        whole if hindsight in ("shares", "both") else observed,
+                        projected,
+                        team,
+                        generic,
+                    )
+                    if hindsight == "shares":
+                        rerate(row, fit.data["design"], fit.b, team, shares)
+                    else:
+                        pending.append((row, team, shares))
+            found += made
         del lower
         if fit.week == 0:
             print(f"{league} {fit.season}: {len(floor.teams)} teams", flush=True)
