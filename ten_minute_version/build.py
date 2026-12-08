@@ -2595,7 +2595,25 @@ def team_ratings(
     # The season-end fit has seen the games the rows predict: correct for each
     # game's own pull downstream.
     chosen = league_settings(league, **(settings or {}))
-    pending: list[tuple[dict, str, Mapping[str, float]]] = []
+    # ... and "quality_players", "quality_team", "quality_offense" and
+    # "quality_defense" take only those of the season-end fit's columns (its
+    # players', its teams' and conferences', one side's), the rest the row's
+    # own fit's: which part of hindsight's quality is worth what.
+    pending: list[tuple[dict, str, Mapping[str, float], np.ndarray]] = []
+
+    def mixed(design: Design, live: np.ndarray, end: np.ndarray) -> np.ndarray:
+        if hindsight in ("quality", "both"):
+            return end
+        take = np.zeros(len(end), bool)
+        players = 2 * len(design.players)
+        if hindsight == "quality_players":
+            take[:players] = True
+        elif hindsight == "quality_team":
+            take[players : design.baseline] = True
+        else:
+            side = 0 if hindsight == "quality_offense" else 1
+            take[side : design.baseline : 2] = True
+        return np.where(take, end, live)
 
     def rerate(row: dict, design: Design, b: np.ndarray, team: str, shares) -> None:
         offense, defense = team_sides(design, b, team, shares, generic)
@@ -2605,8 +2623,11 @@ def team_ratings(
         row["available"] = row["net"] + shift
 
     def at_end(season, data, b, pen, w):
-        for row, team, shares in pending:
-            rerate(row, data["design"], b, team, shares)
+        made: dict[int, np.ndarray] = {}
+        for row, team, shares, live in pending:
+            if id(live) not in made:
+                made[id(live)] = mixed(data["design"], live, b)
+            rerate(row, data["design"], made[id(live)], team, shares)
         pending.clear()
         return variances(data["design"], w, pen, chosen.sigma)
 
@@ -2622,7 +2643,7 @@ def team_ratings(
         cache,
         resume=saved["carried"] if saved else None,
         carried=save if checkpoint else None,
-        at_end=at_end if hindsight in ("quality", "both") else None,
+        at_end=at_end if hindsight not in (None, "shares") else None,
     ):
         if fit.week == 0:
             generic = division_generics(league, fit.season)
@@ -2714,7 +2735,7 @@ def team_ratings(
                     if hindsight == "shares":
                         rerate(row, fit.data["design"], fit.b, team, shares)
                     else:
-                        pending.append((row, team, shares))
+                        pending.append((row, team, shares, fit.b))
             found += made
         del lower
         if fit.week == 0:
