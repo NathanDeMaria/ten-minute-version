@@ -1959,7 +1959,11 @@ def _chain_fits(
     # each player's box value and main team at his last season's end, for
     # `credit_history` and `transfer_*` (experiments)
     wants_history = settings.credit_history > 0
-    wants_moves = settings.transfer_rho != 1.0 or settings.transfer_sd > 0
+    wants_moves = (
+        settings.transfer_rho != 1.0
+        or settings.transfer_sd > 0
+        or settings.week_mover_sd > 0
+    )
     end_box: dict[str, tuple[float, float]] = {}
     end_team: dict[str, str] = {}
     for season in range((resume.season + 1) if resume else first, last + 1):

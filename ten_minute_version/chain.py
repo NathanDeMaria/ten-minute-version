@@ -237,6 +237,14 @@ class ChainSettings:
     # `transfer_sd` per 100 a side.
     transfer_rho: float = 1.0
     transfer_sd: float = 0.0
+    # In the weekly fits only (not the carried season-end fit): every
+    # player's prior widened by `week_player_sd` per 100 a side, and a mover's
+    # or a newcomer's by `week_mover_sd` more, so a season's games can move
+    # its players as far as they really move (the per-part martingale test:
+    # in-season, players moved 1.3-3x what their posteriors allowed, the team
+    # column ~0.7x).
+    week_player_sd: float = 0.0
+    week_mover_sd: float = 0.0
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -543,6 +551,13 @@ def chained_priors(
                 var[d] += (settings.transfer_sd / 100) ** 2
         else:
             (mean[o], var[o]), (mean[d], var[d]) = newcomer(p, season)
+            mover = not generic
+        if not end and not generic:
+            extra = (settings.week_player_sd / 100) ** 2
+            if mover:
+                extra += (settings.week_mover_sd / 100) ** 2
+            var[o] += extra
+            var[d] += extra
         if generic:
             var[o] += (settings.generic_sd / 100) ** 2
             var[d] += (settings.generic_sd / 100) ** 2
