@@ -25,7 +25,7 @@ import urllib.error
 import zlib
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -1889,6 +1889,31 @@ class Carried:
     season: int
     states: Mapping[str, PlayerState]
     last_end: SeasonEnd
+    # returners' moves by (seasons rated, ranked recruit), for
+    # `ChainSettings.development_source` "chain": (offense, defense, weight)
+    moves: Mapping[tuple[int, bool], list[tuple[float, float, float]]] = field(
+        default_factory=dict
+    )
+
+
+def _learned_steps(
+    moves: Mapping[tuple[int, bool], list[tuple[float, float, float]]],
+    split: bool,
+    least: float = 20000.0,
+) -> dict[tuple[int, bool], tuple[float, float]]:
+    """Each (seasons rated, ranked) key's possession-weighted mean move, per
+    possession (off, def); without `split` both rankings share one. A key with
+    under `least` possessions behind it is left out."""
+    pooled: dict[tuple[int, bool], list[tuple[float, float, float]]] = {}
+    for (n, ranked), found in moves.items():
+        pooled.setdefault((n, ranked and split), []).extend(found)
+    out = {}
+    for key, found in pooled.items():
+        a = np.array(found)
+        if a[:, 2].sum() >= least:
+            w = a[:, 2] / a[:, 2].sum()
+            out[key] = (float(w @ a[:, 0]), float(w @ a[:, 1]))
+    return out
 
 
 def _chain_fits(
@@ -1955,6 +1980,9 @@ def _chain_fits(
         )
 
     states: dict[str, PlayerState] = dict(resume.states) if resume else {}
+    moves: dict[tuple[int, bool], list[tuple[float, float, float]]] = {
+        k: list(v) for k, v in (resume.moves if resume else {}).items()
+    }
     last_end = resume.last_end if resume else SeasonEnd()
     # each player's box value and main team at his last season's end, for
     # `credit_history` and `transfer_*` (experiments)
@@ -1973,6 +2001,22 @@ def _chain_fits(
             data = conference_data(data, team_conferences(league, season))
         rows, design = data["rows"], data["design"]
         grown = development_before(ratings, season)
+        steps = None
+        if settings.development_source == "chain":
+            learned = _learned_steps(moves, settings.development_split_ranked)
+            steps = {}
+            for p in data["design"].players:
+                state = states.get(p)
+                if state is None or is_generic(p):
+                    continue
+                n = min(state.seasons, 3)
+                r = found.get(p)
+                ranked = settings.development_split_ranked and bool(
+                    r is not None and r.rank
+                )
+                step = learned.get((n, ranked)) or learned.get((n, False))
+                if step is not None:
+                    steps[p] = step
 
         outside = _outside_teams(tables, league, season)
         players = len(design.players)
@@ -2078,6 +2122,7 @@ def _chain_fits(
                 box_extra=extra,
                 last_box=last_box,
                 moved=moved,
+                steps=steps,
             )
 
         if season > first:
@@ -2135,9 +2180,29 @@ def _chain_fits(
             else:
                 # carrying needs only each column's variance
                 square = variances(design, w, pen, settings.sigma)
-            states = carry(design, b, square, design.column_squares(w), season, states)
+            on_floor = design.column_squares(w)
+            if settings.development_source == "chain":
+                for i, p in enumerate(design.players):
+                    state = states.get(p)
+                    if (
+                        state is None
+                        or is_generic(p)
+                        or season - state.season > settings.gap
+                        or on_floor[2 * i] < settings.development_min_possessions
+                    ):
+                        continue
+                    r = found.get(p)
+                    key = (min(state.seasons, 3), bool(r is not None and r.rank))
+                    moves.setdefault(key, []).append(
+                        (
+                            float(b[2 * i] - state.offense),
+                            float(b[2 * i + 1] - state.defense),
+                            float(on_floor[2 * i]),
+                        )
+                    )
+            states = carry(design, b, square, on_floor, season, states)
             if carried is not None and season < last:
-                carried(Carried(season, states, last_end))
+                carried(Carried(season, states, last_end, moves))
     if final is not None:
         final["states"], final["last_end"] = states, last_end
 
@@ -2303,7 +2368,10 @@ def chain(
                     if chosen.conference_penalty
                     else ""
                 )
-                + "".join(f"-{k}{v:g}" for k, v in sorted(overrides.items()))
+                + "".join(
+                    f"-{k}{v:g}" if isinstance(v, (int, float)) else f"-{k}{v}"
+                    for k, v in sorted(overrides.items())
+                )
             )
         )
         + ("-shares" if score == "shares" else "")

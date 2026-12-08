@@ -249,6 +249,16 @@ class ChainSettings:
     # top of `development`: the average step learned from season ratings came
     # out short of how far returners really moved to the season's end.
     returner_shift: float = 0.0
+    # Where a returner's development step comes from: "ratings", the average
+    # change of `season_ratings` between seasons (`development`), whose
+    # ratings are shrunk, so the step came out short; or "chain", the chain's
+    # own returners' moves from their carried columns to the season-end fit's,
+    # by seasons rated, weighted by possessions, over the seasons before (at
+    # least `development_min_possessions` on the floor), split by whether he
+    # was a ranked recruit with `development_split_ranked`.
+    development_source: str = "ratings"
+    development_min_possessions: float = 300.0
+    development_split_ranked: bool = False
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -485,6 +495,7 @@ def chained_priors(
     box_extra: np.ndarray | None = None,
     last_box: np.ndarray | None = None,
     moved: np.ndarray | None = None,
+    steps: Mapping[str, tuple[float, float]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """(prior mean, penalty) for every column of `design` in `season`: see
     the module's docstring. `box` is the box-score prior from the games so
@@ -535,6 +546,8 @@ def chained_priors(
         if state is not None and (generic or season - state.season <= settings.gap):
             gap = season - state.season
             step = (grown or {}).get(min(state.seasons, 3), (0.0, 0.0))
+            if steps is not None and p in steps:
+                step = steps[p]
             if not settings.development or generic:
                 step = (0.0, 0.0)
             keep = 1.0 if generic else settings.carry_rho**gap
