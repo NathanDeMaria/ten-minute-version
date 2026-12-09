@@ -211,6 +211,7 @@ from ten_minute_version.stints import season_tables
 from ten_minute_version.team_ratings import (
     TEAM_RATING_SCHEMA,
     Floor,
+    blended_shares,
     net_sds,
     shrunk_pace,
     team_rating_rows,
@@ -2250,6 +2251,7 @@ def team_ratings(
     settings: Mapping | None = None,
     absent_own: float | None = None,
     absent_box: float | None = None,
+    share_prior_games: float = 0.0,
 ):
     """
     Every team's rating as of each week's cut in every season after
@@ -2279,6 +2281,8 @@ def team_ratings(
     lineups `chain` scores -- which a role change can't be judged on.
     `absent_own` and `absent_box` value a missing player in the available
     net (`_available`); `ABSENT`'s for the league unless given.
+    `share_prior_games` averages a team's shares so far with its projection's
+    (`team_ratings.blended_shares`); 0, the default, is shares so far alone.
     """
     default_own, default_box = ABSENT[league]
     absent_own = default_own if absent_own is None else absent_own
@@ -2338,6 +2342,8 @@ def team_ratings(
         "settings": dict(settings or {}),
         "absent": [absent_own, absent_box],
     }
+    if share_prior_games:
+        key["share_prior_games"] = share_prior_games
     saved = _load_checkpoint(checkpoint, key)
     if saved is not None:
         found = saved["found"]
@@ -2403,7 +2409,9 @@ def team_ratings(
             pace = floor.pace(train)
             games = floor.games(train)
             typical = float(np.mean(list((pace or last_pace or {"": 68.0}).values())))
-            observed = floor.shares(train)
+            observed = blended_shares(
+                floor.shares(train), projected, games, share_prior_games
+            )
             found += team_rating_rows(
                 league,
                 fit.season,

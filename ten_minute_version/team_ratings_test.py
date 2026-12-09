@@ -11,6 +11,7 @@ from .ratings import Design, Rows, penalties
 from .team_ratings import (
     TEAM_RATING_SCHEMA,
     Floor,
+    blended_shares,
     home_margin,
     net_sds,
     shrunk_pace,
@@ -201,3 +202,19 @@ def test_a_team_none_of_whose_players_are_rated_is_the_generic_player():
     assert team_sides(design, b, "X", outside, lambda t: GENERIC) == pytest.approx(
         (-0.2, -0.15)
     )
+
+
+def test_blended_shares():
+    observed = {"H": {"h1": 0.6, "h2": 0.4}, "A": {"a1": 1.0}, "N": {"n1": 1.0}}
+    # h3 is projected but hasn't played: he stays out, and h1/h2's projection
+    # is renormalised among the two of them (0.3/0.1 -> 0.75/0.25)
+    projected = {"H": {"h1": 0.3, "h2": 0.1, "h3": 0.6}, "A": {"a2": 1.0}}
+    games = {"H": 2, "A": 3, "N": 1}
+    out = blended_shares(observed, projected, games, 2.0)
+    assert out["H"] == pytest.approx({"h1": 0.675, "h2": 0.325})
+    assert sum(out["H"].values()) == pytest.approx(1.0)
+    # nobody who played was projected, or nothing was: shares as played
+    assert out["A"] == {"a1": 1.0}
+    assert out["N"] == {"n1": 1.0}
+    # 0 is shares so far, untouched
+    assert blended_shares(observed, projected, games, 0.0) == observed

@@ -182,6 +182,37 @@ def team_shares(
     return observed.get(team) or projected.get(team) or {generic(team): 1.0}
 
 
+def blended_shares(
+    observed: Mapping[str, Shares],
+    projected: Mapping[str, Shares],
+    games: Mapping[str, int],
+    prior_games: float,
+) -> dict[str, Shares]:
+    """Each team's shares so far, averaged with its projection's `prior_games`
+    games, the way `shrunk_pace` treats pace: after n games a player's share
+    is (n * played + prior_games * projected) / (n + prior_games). Only over
+    the players who have played: the projection is renormalised among them,
+    so a player who hasn't appeared yet stays out (who's missing is the
+    available net's question), and a backfill's projection -- over everyone
+    who played that season -- can't leak who arrives later."""
+    if prior_games <= 0:
+        return dict(observed)
+    out = {}
+    for team, seen in observed.items():
+        n = games.get(team, 0)
+        guess = projected.get(team) or {}
+        among = {p: guess[p] for p in seen if p in guess}
+        total = sum(among.values())
+        if n <= 0 or total <= 0:
+            out[team] = dict(seen)
+            continue
+        w = prior_games / (n + prior_games)
+        out[team] = {
+            p: (1 - w) * s + w * among.get(p, 0.0) / total for p, s in seen.items()
+        }
+    return out
+
+
 def rated_shares(
     at: Mapping[str, int], shares: Shares, generic: str = GENERIC
 ) -> Shares:
