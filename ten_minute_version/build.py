@@ -25,7 +25,7 @@ import urllib.error
 import zlib
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -57,6 +57,7 @@ from ten_minute_version.carryover import (
 )
 from ten_minute_version.chain import (
     ChainSettings,
+    Move,
     PlayerState,
     SeasonEnd,
     baseline_priors,
@@ -64,7 +65,9 @@ from ten_minute_version.chain import (
     chained_priors,
     chained_table,
     league_settings,
+    learned_development,
     possession_shares,
+    returner_moves,
 )
 from ten_minute_version.chain import development as chain_development
 from ten_minute_version.conferences import (
@@ -1863,6 +1866,9 @@ class Carried:
     season: int
     states: Mapping[str, PlayerState]
     last_end: SeasonEnd
+    # every season's returners' moves so far, by seasons rated, for
+    # development learned from the chain (`chain.learned_development`)
+    moves: Mapping[int, list[Move]] = field(default_factory=dict)
 
 
 def _chain_fits(
@@ -1895,6 +1901,8 @@ def _chain_fits(
     the season it was carried from, as if the seasons before had been fitted;
     `carried`, if given, sees what each season but the last carries, once its
     weeks have been yielded -- the two are how `team_ratings` checkpoints.
+    `final` also gets the development step the season after `last` takes
+    ("grown"), as each season's here is taken.
     """
     ratings = _rating_tables(league, tables)
     _needed(ratings, range(first, last), "season_ratings.parquet", "season_ratings")
@@ -1909,13 +1917,26 @@ def _chain_fits(
 
     states: dict[str, PlayerState] = dict(resume.states) if resume else {}
     last_end = resume.last_end if resume else SeasonEnd()
+    # a save from before saves carried moves has none
+    moves: dict[int, list[Move]] = {
+        n: list(seen) for n, seen in getattr(resume, "moves", {}).items()
+    }
+
+    def grown_for(season: int) -> dict[int, tuple[float, float]]:
+        """The development step into `season`: the chain's own returners',
+        where enough of them have been seen, else `season_ratings`'."""
+        step = development_before(ratings, season)
+        if settings.development_source == "chain":
+            step = {**step, **learned_development(moves)}
+        return step
+
     for season in range((resume.season + 1) if resume else first, last + 1):
         data = _load_chain_cache(cache, league, season)
         assert data is not None, f"no chain_weeks cache for {league} {season}"
         if settings.conference_penalty > 0:
             data = conference_data(data, team_conferences(league, season))
         rows, design = data["rows"], data["design"]
-        grown = development_before(ratings, season)
+        grown = grown_for(season)
 
         outside = _outside_teams(tables, league, season)
 
@@ -1977,11 +1998,19 @@ def _chain_fits(
             else:
                 # carrying needs only each column's variance
                 square = variances(design, w, pen, settings.sigma)
-            states = carry(design, b, square, design.column_squares(w), season, states)
+            possessions = design.column_squares(w)
+            if settings.development_source == "chain":
+                season_moves = returner_moves(
+                    design, b, possessions, season, states, settings
+                )
+                for n, seen in season_moves.items():
+                    moves.setdefault(n, []).extend(seen)
+            states = carry(design, b, square, possessions, season, states)
             if carried is not None and season < last:
-                carried(Carried(season, states, last_end))
+                carried(Carried(season, states, last_end, moves))
     if final is not None:
         final["states"], final["last_end"] = states, last_end
+        final["grown"] = grown_for(last + 1)
 
 
 def chain(
@@ -2527,7 +2556,7 @@ def live_kit(
         season,
         final["states"],
         final["last_end"],
-        development_before(_rating_tables(league, tables), season),
+        final["grown"],
         model,
         history(season),
         Floor.build(rows).pace(np.ones(len(rows), bool)),
