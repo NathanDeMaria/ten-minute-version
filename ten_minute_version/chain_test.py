@@ -15,12 +15,15 @@ from .chain import (
     carry,
     chained_priors,
     chained_table,
+    coach_group,
     development,
     league_settings,
+    learned_coaching,
     learned_development,
     possession_shares,
     returner_moves,
     role_shift,
+    team_moves,
 )
 from .context import GameContext, Team
 from .posterior import Reported
@@ -245,6 +248,49 @@ def test_learned_development_is_the_possession_weighted_move_by_seasons():
     # too few possessions behind it: left for `development` to stand in
     assert 2 not in learned
     assert learned_development(moves, least=0.0)[2] == (0.05, 0.05)
+
+
+def test_coach_groups():
+    assert coach_group("left_for_job") == "left_for_job"
+    assert coach_group("fired") == "fired"
+    for reason in ("retired", "resigned", "health", "interim_replaced", "other"):
+        assert coach_group(reason) == "other"
+
+
+def test_team_moves_are_from_where_a_column_started_by_coach_group():
+    rows, design = _design()
+    b = np.zeros(design.columns)
+    h = design.teams.index("H")
+    b[design.team_column(h, "offense")] = 0.01
+    b[design.team_column(h, "defense")] = -0.02
+    last = SeasonEnd(teams={"H": (0.04, 0.0), "A": (0.0, 0.0)})
+    # A's coach didn't leave; a team the last season didn't carry has no move
+    moved = team_moves(design, b, last, {"H": "left_for_job", "X": "fired"}, SETTINGS)
+    assert list(moved) == ["left_for_job"]
+    assert np.allclose(moved["left_for_job"], [(0.01 - 0.04, -0.02)])
+
+
+def test_learned_coaching_is_each_groups_mean_move():
+    moves = {"left_for_job": [(-0.04, 0.0), (-0.02, -0.02)], "fired": [(0.01, 0.0)]}
+    learned = learned_coaching(moves, least=2)
+    assert np.allclose(learned["left_for_job"], (-0.03, -0.01))
+    # too few seen: no shift
+    assert "fired" not in learned
+
+
+def test_a_coached_team_starts_its_column_shifted():
+    rows, design = _design()
+    last = SeasonEnd(teams={"H": (0.04, 0.01), "A": (0.02, 0.0)})
+    no_box = np.zeros(len(design.players), bool)
+    args = (design, 2024, {}, _newcomer, np.zeros(design.columns), no_box, SETTINGS)
+    plain, plain_pen = chained_priors(*args, last=last)
+    mean, pen = chained_priors(*args, last=last, coached={"H": (-0.03, -0.01)})
+    h, a = design.teams.index("H"), design.teams.index("A")
+    assert np.isclose(mean[design.team_column(h, "offense")], 0.01)
+    assert np.isclose(mean[design.team_column(h, "defense")], 0.0)
+    a_offense = design.team_column(a, "offense")
+    assert mean[a_offense] == plain[a_offense]
+    assert np.array_equal(pen, plain_pen)
 
 
 def test_league_settings_learn_development_from_the_chain():

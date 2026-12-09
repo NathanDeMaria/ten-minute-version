@@ -221,6 +221,13 @@ class ChainSettings:
     # `season_ratings` (`development`). `league_settings` has "chain".
     development_source: str = "ratings"
     development_min_possessions: float = 300.0
+    # Where a team's column starts after its head coach left: "none", at
+    # `program` of its last one like any team's; "chain", moved by the mean
+    # move of the columns of teams whose coach left the same way
+    # (`coach_group`) over the seasons before (`learned_coaching`), once at
+    # least `coach_min_teams` of them have been seen.
+    coach_source: str = "none"
+    coach_min_teams: int = 30
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -493,6 +500,63 @@ def learned_development(
     return out
 
 
+#: How a team's head coach left before a season, as the chain groups it: a
+#: coach who left for another job takes what the team's column carried with
+#: him (womens 2016-2025, the week-0 column 3.45 per 100 too high, t -7); a
+#: fired one leaves it (+0.08); the rest -- retired, resigned, an interim
+#: replaced -- are "other".
+COACH_GROUPS = ("left_for_job", "fired", "other")
+
+#: A team column's move over a season, (offense, defense) per possession.
+TeamMove = tuple[float, float]
+
+
+def coach_group(reason: str) -> str:
+    """The `COACH_GROUPS` group of a say-youll-remember-me departure reason."""
+    return reason if reason in ("left_for_job", "fired") else "other"
+
+
+def team_moves(
+    design: Design,
+    b: np.ndarray,
+    last: SeasonEnd,
+    groups: Mapping[str, str],
+    settings: ChainSettings,
+) -> dict[str, list[TeamMove]]:
+    """The season's team columns' moves by how their coach left: every team
+    in `groups` (its `coach_group` this season) that `last` carried, from
+    where its column started (`program` of `last`'s) to the season-end fit
+    `b`."""
+    out: dict[str, list[TeamMove]] = {}
+    for j, t in enumerate(design.teams):
+        group = groups.get(t)
+        if group is None or t not in last.teams:
+            continue
+        o, d = last.teams[t]
+        out.setdefault(group, []).append(
+            (
+                float(b[design.team_column(j, "offense")] - settings.program * o),
+                float(b[design.team_column(j, "defense")] - settings.program * d),
+            )
+        )
+    return out
+
+
+def learned_coaching(
+    moves: Mapping[str, Sequence[TeamMove]], least: int = 30
+) -> dict[str, TeamMove]:
+    """Each coach group's mean team-column move (offense, defense) per
+    possession, for a group with at least `least` team-seasons behind it."""
+    return {
+        group: (
+            float(np.mean([m[0] for m in found])),
+            float(np.mean([m[1] for m in found])),
+        )
+        for group, found in moves.items()
+        if len(found) >= least
+    }
+
+
 def baseline_priors(design: Design, box: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """`season_ratings`' priors: every player at his box score, penalty 1000,
     and each team at penalty 30."""
@@ -512,6 +576,7 @@ def chained_priors(
     end: bool = False,
     outside: Collection[str] = frozenset(),
     shares: Shares | None = None,
+    coached: Mapping[str, TeamMove] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """(prior mean, penalty) for every column of `design` in `season`: see
     the module's docstring. `box` is the box-score prior from the games so
@@ -519,7 +584,8 @@ def chained_priors(
     `last` the last season's end. Its baseline and home edge are
     unpenalised, so they're their prior only until a game touches them --
     but before the first game, without them, every prediction is at no home
-    edge. A team starts at `program` of its last column. `end` is the
+    edge. A team starts at `program` of its last column, moved by its
+    `coached` shift if it has one (`learned_coaching`). `end` is the
     season-end fit, the one carried: its returners drift by `drift_sd`,
     the weekly fits' by `week_drift_sd`. A team in `outside` (from outside
     Division I) has its column at `outside_sd`, if set. `shares`, if given,
@@ -532,8 +598,9 @@ def chained_priors(
     for j, t in enumerate(design.teams):
         if t in last.teams:
             o, d = last.teams[t]
-            mean[design.team_column(j, "offense")] = settings.program * o
-            mean[design.team_column(j, "defense")] = settings.program * d
+            shift_o, shift_d = (coached or {}).get(t, (0.0, 0.0))
+            mean[design.team_column(j, "offense")] = settings.program * o + shift_o
+            mean[design.team_column(j, "defense")] = settings.program * d + shift_d
         if settings.outside_sd > 0 and t in outside:
             for side in ("offense", "defense"):
                 pen[design.team_column(j, side)] = (

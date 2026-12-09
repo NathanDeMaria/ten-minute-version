@@ -60,14 +60,18 @@ from ten_minute_version.chain import (
     Move,
     PlayerState,
     SeasonEnd,
+    TeamMove,
     baseline_priors,
     carry,
     chained_priors,
     chained_table,
+    coach_group,
     league_settings,
+    learned_coaching,
     learned_development,
     possession_shares,
     returner_moves,
+    team_moves,
 )
 from ten_minute_version.chain import development as chain_development
 from ten_minute_version.conferences import (
@@ -1869,6 +1873,36 @@ class Carried:
     # every season's returners' moves so far, by seasons rated, for
     # development learned from the chain (`chain.learned_development`)
     moves: Mapping[int, list[Move]] = field(default_factory=dict)
+    # every season's team columns' moves so far, by how the team's coach
+    # left (`chain.learned_coaching`)
+    team_moves: Mapping[str, list[TeamMove]] = field(default_factory=dict)
+
+
+#: say-youll-remember-me's name for each basketball league.
+COACH_LEAGUES = {"mens": "ncaambb", "womens": "ncaawbb"}
+
+
+def coach_departures(league: str) -> dict[int, dict[str, str]]:
+    """By season, each team (ESPN id) whose head coach left before it, and
+    how (`chain.coach_group`): say-youll-remember-me's head-coach changes
+    that first matter for the season and didn't happen during it -- a
+    mid-season change is the season it happened in, carried into the next
+    already. A team with two (a hire who left before coaching a game) is
+    its first."""
+    import say_youll_remember_me as syrm
+
+    out: dict[int, dict[str, str]] = {}
+    changes = sorted(
+        syrm.head_coach_changes(COACH_LEAGUES[league]),
+        key=lambda c: (c.season, c.date or ""),
+    )
+    for change in changes:
+        if change.midseason:
+            continue
+        out.setdefault(change.season, {}).setdefault(
+            str(change.espn_id), coach_group(change.reason)
+        )
+    return out
 
 
 def _chain_fits(
@@ -1930,6 +1964,20 @@ def _chain_fits(
             step = {**step, **learned_development(moves)}
         return step
 
+    coaching = settings.coach_source == "chain"
+    departures = coach_departures(league) if coaching else {}
+    coach_moves: dict[str, list[TeamMove]] = {
+        g: list(seen) for g, seen in getattr(resume, "team_moves", {}).items()
+    }
+
+    def coached_for(season: int) -> dict[str, TeamMove]:
+        """Each team whose coach left before `season`: its column's shift,
+        learned from the seasons before (`chain.learned_coaching`)."""
+        learned = learned_coaching(coach_moves, settings.coach_min_teams)
+        return {
+            t: learned[g] for t, g in departures.get(season, {}).items() if g in learned
+        }
+
     for season in range((resume.season + 1) if resume else first, last + 1):
         data = _load_chain_cache(cache, league, season)
         assert data is not None, f"no chain_weeks cache for {league} {season}"
@@ -1937,6 +1985,7 @@ def _chain_fits(
             data = conference_data(data, team_conferences(league, season))
         rows, design = data["rows"], data["design"]
         grown = grown_for(season)
+        coached = coached_for(season) if coaching else None
 
         outside = _outside_teams(tables, league, season)
 
@@ -1960,6 +2009,7 @@ def _chain_fits(
                 shares=possession_shares(design, weight)
                 if settings.role_offense or settings.role_defense or settings.credit_box
                 else None,
+                coached=coached,
             )
 
         if season > first:
@@ -1988,6 +2038,14 @@ def _chain_fits(
         w = rows.possessions.astype(float)
         mean, pen = priors_for(data["box"], data["has_box"], w, end=True)
         b = solve(design, data["y"], w, pen, prior=mean)
+        if coaching and not baseline:
+            # measured from where the column started, before `last_end`
+            # becomes this season's
+            seen_moves = team_moves(
+                design, b, last_end, departures.get(season, {}), settings
+            )
+            for g, seen in seen_moves.items():
+                coach_moves.setdefault(g, []).extend(seen)
         last_end = SeasonEnd.of(design, b)
         if not carry_home:
             last_end = SeasonEnd(teams=last_end.teams)
@@ -2007,7 +2065,7 @@ def _chain_fits(
                     moves.setdefault(n, []).extend(seen)
             states = carry(design, b, square, possessions, season, states)
             if carried is not None and season < last:
-                carried(Carried(season, states, last_end, moves))
+                carried(Carried(season, states, last_end, moves, coach_moves))
     if final is not None:
         final["states"], final["last_end"] = states, last_end
         final["grown"] = grown_for(last + 1)

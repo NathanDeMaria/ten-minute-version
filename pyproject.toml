@@ -17,10 +17,14 @@ dependencies = [
     # Unpinned here, so Cassandra's pin is the one it installs beside this
     # package; this repo's own environment pins it below.
     "call-it-what-you-want",
+    # How a team's head coach left before a season (`build.coach_departures`).
+    # Unpinned the same way: Cassandra reads the same facts at its own pin.
+    "say-youll-remember-me",
 ]
 
 [tool.uv.sources]
 call-it-what-you-want = { git = "https://github.com/NathanDeMaria/call-it-what-you-want.git", rev = "472c117a90769bb3dbea02316f86a7aaf5c2c83c" }
+say-youll-remember-me = { git = "https://github.com/NathanDeMaria/say-youll-remember-me.git", rev = "bcab6ebeb9a0d7b33ae9c2755ca8d8e1cfe59a5d" }
 
 [dependency-groups]
 dev = [
@@ -37,6 +41,12 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["ten_minute_version"]
+
+[tool.uv]
+# say-youll-remember-me declares its own pin of call-it-what-you-want, and a
+# second rev of the same package is a "conflicting URLs" error; this repo's
+# pin above is the one its environment uses, as Cassandra's is in Cassandra's.
+override-dependencies = ["call-it-what-you-want"]
 
 # Below here is the template's. `copier update` brings changes to it from
 # mirrorball, so per-repo additions are better made as new keys than as edits.
