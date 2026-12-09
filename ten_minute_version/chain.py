@@ -75,6 +75,26 @@ Letting older games count less (an exponential forgetting factor, as a
 random-walk Kalman filter would) did nothing at a 120-day memory and hurt
 at 60.
 
+**A returner's development**, the step his carried columns take into a new
+season, is learned from the chain's own returners (`learned_development`):
+the possession-weighted mean move from a returner's carried columns to his
+next season-end fit's, by seasons rated, over the seasons before. It was the
+average change between `season_ratings` (`development`), whose ratings are
+shrunk (penalty 1000), so the step came out short: from his week-0 prior to
+the season's end a returner moved on +0.37 per 100 (womens: +0.46, +0.37 and
++0.23 at 1, 2 and 3+ seasons rated) and +0.25 (mens) more. Team-ratings
+backfills, 2014-2025,
+through Cassandra's glicko_players at its published fit, Brier change paired
+by game: womens -0.71 +- 0.15e-4 (10 of 12 seasons; 2019-2025 -0.88 +-
+0.23), mens -0.21 +- 0.12 (8 of 12; 2019-2025 -0.22 +- 0.20), most of it
+in the first three weeks. The first seasons have too little history
+and keep the old step (`development_min_possessions`, 20,000 possessions a
+step), so 2019-2025 is the fair read: there, adding the measured shortfall
+to the old step as a constant does as well (womens -0.77, mens -0.21), and
+learning it is the same thing without a hand-set number. A floor of 100
+possessions rather than 300 did the same; a separate step for ranked
+recruits did worse in both leagues.
+
 **A player's role** says what his few possessions can't. A player who's
 barely played sits at his prior, against his team's column: at his team's
 level, give or take what's known of him. But a coach plays his best players
@@ -107,7 +127,7 @@ mens 11.827 -> 11.812 (t -6.3, better in 12 of 12 seasons), womens 12.785
 lower t, flattening -- the slopes as measured are kept.
 """
 
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -194,6 +214,13 @@ class ChainSettings:
     # season-end fit, the one carried, moves too; leaving it out measured the
     # same, as each season's own box scores move a returner again.
     credit_box: float = 0.0
+    # Where a returner's development step comes from (see the module's
+    # docstring): "chain", the chain's own returners' moves over the seasons
+    # before (`learned_development`), each with at least
+    # `development_min_possessions` on the floor; "ratings", the change between
+    # `season_ratings` (`development`). `league_settings` has "chain".
+    development_source: str = "ratings"
+    development_min_possessions: float = 300.0
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -234,13 +261,15 @@ CREDIT = {"mens": 0.5, "womens": 0.5}
 
 def league_settings(league: str, **changes) -> ChainSettings:
     """The chain's settings for `league`: the defaults, its `ROLE` slopes,
-    its `CONFERENCE` penalty, its `CREDIT`, and `changes`."""
+    its `CONFERENCE` penalty, its `CREDIT`, development learned from the
+    chain, and `changes`."""
     offense, defense = ROLE[league]
     found = ChainSettings(
         role_offense=offense,
         role_defense=defense,
         conference_penalty=CONFERENCE[league],
         credit_box=CREDIT[league],
+        development_source="chain",
     )
     return replace(found, **changes)
 
@@ -404,6 +433,64 @@ def development(
         else (0.0, 0.0)
         for n, found in changes.items()
     }
+
+
+# A returner's move into a season: (offense, defense) per possession from his
+# carried columns to the season-end fit's, and his possessions on the floor.
+Move = tuple[float, float, float]
+
+
+def returner_moves(
+    design: Design,
+    b: np.ndarray,
+    possessions: np.ndarray,
+    season: int,
+    states: Mapping[str, PlayerState],
+    settings: ChainSettings,
+) -> dict[int, list[Move]]:
+    """The season's returners' moves by seasons rated (1, 2, 3+): every
+    player carried into `season` (within `gap`) who was on the floor for at
+    least `development_min_possessions` of the season's offense
+    (`possessions` by column, `Design.column_squares`), from his carried
+    columns in `states` to the season-end fit `b`. A generic player is a
+    division, not a returner."""
+    out: dict[int, list[Move]] = {}
+    for i, p in enumerate(design.players):
+        state = states.get(p)
+        if (
+            state is None
+            or is_generic(p)
+            or season - state.season > settings.gap
+            or possessions[2 * i] < settings.development_min_possessions
+        ):
+            continue
+        out.setdefault(min(state.seasons, 3), []).append(
+            (
+                float(b[2 * i] - state.offense),
+                float(b[2 * i + 1] - state.defense),
+                float(possessions[2 * i]),
+            )
+        )
+    return out
+
+
+def learned_development(
+    moves: Mapping[int, Sequence[Move]], least: float = 20000.0
+) -> dict[int, tuple[float, float]]:
+    """Each seasons-rated count's possession-weighted mean move (offense,
+    defense) per possession: the development step, as `development` gives
+    it. A count with under `least` possessions behind it is left out, for
+    `development`'s step to stand in."""
+    out = {}
+    for n, found in moves.items():
+        a = np.array(found, float).reshape(-1, 3)
+        total = a[:, 2].sum()
+        if total >= least:
+            out[n] = (
+                float(a[:, 0] @ a[:, 2] / total),
+                float(a[:, 1] @ a[:, 2] / total),
+            )
+    return out
 
 
 def baseline_priors(design: Design, box: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

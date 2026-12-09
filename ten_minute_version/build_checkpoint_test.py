@@ -31,3 +31,12 @@ def test_a_save_replaces_the_last_whole_and_leaves_no_partial(tmp_path):
     saved = _load_checkpoint(str(path), KEY)
     assert saved is not None and saved["carried"].season == 2020
     assert [p.name for p in tmp_path.iterdir()] == ["save.pkl"]
+
+
+def test_a_save_keeps_the_returners_moves_and_an_old_one_has_none(tmp_path):
+    path = str(tmp_path / "save.pkl")
+    carried = Carried(2019, {}, SeasonEnd(), {1: [(0.01, 0.0, 400.0)]})
+    _save_checkpoint(path, {**KEY, "carried": carried, "found": []})
+    saved = _load_checkpoint(path, KEY)
+    assert saved is not None and saved["carried"].moves == {1: [(0.01, 0.0, 400.0)]}
+    assert Carried(2019, {}, SeasonEnd()).moves == {}

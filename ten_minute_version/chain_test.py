@@ -17,7 +17,9 @@ from .chain import (
     chained_table,
     development,
     league_settings,
+    learned_development,
     possession_shares,
+    returner_moves,
     role_shift,
 )
 from .context import GameContext, Team
@@ -209,6 +211,46 @@ def test_development_is_the_average_change_by_seasons_before():
     grown = development(tables)
     assert np.allclose(grown[1], ((1.0 + 1.0) / 2 / 100, (1.0 + 2.0) / 2 / 100))
     assert np.allclose(grown[2], (0.005, 0.0))
+
+
+def test_a_returners_move_is_from_his_carried_columns_to_the_season_end_fit():
+    rows, design = _design()
+    b = np.zeros(design.columns)
+    at = {p: i for i, p in enumerate(design.players)}
+    b[2 * at["old"]], b[2 * at["old"] + 1] = 0.03, -0.01
+    b[2 * at["h3"]] = 0.05
+    states = {
+        "old": PlayerState(2024, 0.01, 0.01, 1e-4, 1e-4, 1),
+        "h3": PlayerState(2024, 0.02, 0.0, 1e-4, 1e-4, 4),
+        # away longer than the gap: a newcomer, not a returner
+        "a1": PlayerState(2020, 0.0, 0.0, 1e-4, 1e-4, 2),
+    }
+    possessions = np.full(design.columns, 400.0)
+    moves = returner_moves(design, b, possessions, 2025, states, SETTINGS)
+    assert sorted(moves) == [1, 3]
+    assert np.allclose(moves[1], [(0.02, -0.02, 400.0)])
+    assert np.allclose(moves[3], [(0.03, 0.0, 400.0)])
+    # under the floor of possessions on the floor, not counted
+    thin = np.full(design.columns, 100.0)
+    assert returner_moves(design, b, thin, 2025, states, SETTINGS) == {}
+
+
+def test_learned_development_is_the_possession_weighted_move_by_seasons():
+    moves = {
+        1: [(0.02, 0.0, 30000.0), (0.0, 0.02, 10000.0)],
+        2: [(0.05, 0.05, 1000.0)],
+    }
+    learned = learned_development(moves)
+    assert np.allclose(learned[1], (0.015, 0.005))
+    # too few possessions behind it: left for `development` to stand in
+    assert 2 not in learned
+    assert learned_development(moves, least=0.0)[2] == (0.05, 0.05)
+
+
+def test_league_settings_learn_development_from_the_chain():
+    for league in ("mens", "womens"):
+        assert league_settings(league).development_source == "chain"
+    assert ChainSettings().development_source == "ratings"
 
 
 def test_the_chained_table_reports_sds_per_100():
