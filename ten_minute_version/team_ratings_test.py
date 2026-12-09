@@ -205,16 +205,35 @@ def test_a_team_none_of_whose_players_are_rated_is_the_generic_player():
 
 
 def test_blended_shares():
-    observed = {"H": {"h1": 0.6, "h2": 0.4}, "A": {"a1": 1.0}, "N": {"n1": 1.0}}
-    # h3 is projected but hasn't played: he stays out, and h1/h2's projection
-    # is renormalised among the two of them (0.3/0.1 -> 0.75/0.25)
-    projected = {"H": {"h1": 0.3, "h2": 0.1, "h3": 0.6}, "A": {"a2": 1.0}}
+    # shares as `Floor.shares` has them: five a team, one per spot on the floor
+    starters = {"h1": 1.0, "h2": 1.0, "h3": 1.0, "h4": 1.0}
+    observed = {
+        "H": {**starters, "h5": 0.6, "h6": 0.4},
+        "A": {"a1": 5.0},
+        "N": {"n1": 5.0},
+    }
+    # h7 is projected but hasn't played: he stays out, and the rest of the
+    # projection (4.0 of it) is rescaled to the shares' own 5
+    projected = {
+        "H": {
+            "h1": 0.9,
+            "h2": 0.9,
+            "h3": 0.9,
+            "h4": 0.9,
+            "h5": 0.3,
+            "h6": 0.1,
+            "h7": 1.0,
+        },
+        "A": {"a2": 5.0},
+    }
     games = {"H": 2, "A": 3, "N": 1}
     out = blended_shares(observed, projected, games, 2.0)
-    assert out["H"] == pytest.approx({"h1": 0.675, "h2": 0.325})
-    assert sum(out["H"].values()) == pytest.approx(1.0)
+    assert out["H"] == pytest.approx(
+        {**{p: 1.0625 for p in starters}, "h5": 0.4875, "h6": 0.2625}
+    )
+    assert sum(out["H"].values()) == pytest.approx(5.0)
     # nobody who played was projected, or nothing was: shares as played
-    assert out["A"] == {"a1": 1.0}
-    assert out["N"] == {"n1": 1.0}
+    assert out["A"] == {"a1": 5.0}
+    assert out["N"] == {"n1": 5.0}
     # 0 is shares so far, untouched
     assert blended_shares(observed, projected, games, 0.0) == observed

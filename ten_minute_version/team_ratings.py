@@ -191,10 +191,11 @@ def blended_shares(
     """Each team's shares so far, averaged with its projection's `prior_games`
     games, the way `shrunk_pace` treats pace: after n games a player's share
     is (n * played + prior_games * projected) / (n + prior_games). Only over
-    the players who have played: the projection is renormalised among them,
-    so a player who hasn't appeared yet stays out (who's missing is the
-    available net's question), and a backfill's projection -- over everyone
-    who played that season -- can't leak who arrives later."""
+    the players who have played: the projection is rescaled among them to
+    the shares' own total (five, a player per spot on the floor), so a
+    player who hasn't appeared yet stays out (who's missing is the available
+    net's question), and a backfill's projection -- over everyone who played
+    that season -- can't leak who arrives later."""
     if prior_games <= 0:
         return dict(observed)
     out = {}
@@ -207,8 +208,9 @@ def blended_shares(
             out[team] = dict(seen)
             continue
         w = prior_games / (n + prior_games)
+        scale = sum(seen.values()) / total
         out[team] = {
-            p: (1 - w) * s + w * among.get(p, 0.0) / total for p, s in seen.items()
+            p: (1 - w) * s + w * scale * among.get(p, 0.0) for p, s in seen.items()
         }
     return out
 
