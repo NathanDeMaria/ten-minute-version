@@ -60,14 +60,20 @@ from ten_minute_version.chain import (
     Move,
     PlayerState,
     SeasonEnd,
+    TransferMove,
     baseline_priors,
     carry,
     chained_priors,
     chained_table,
     league_settings,
     learned_development,
+    learned_transfer,
+    newcomer_moves,
     possession_shares,
+    recruit_band,
     returner_moves,
+    transfer_moves,
+    transfer_tier,
 )
 from ten_minute_version.chain import development as chain_development
 from ten_minute_version.conferences import (
@@ -215,6 +221,7 @@ from ten_minute_version.team_ratings import (
     shrunk_pace,
     team_rating_rows,
     team_shares,
+    team_sides,
 )
 
 
@@ -1869,6 +1876,37 @@ class Carried:
     # every season's returners' moves so far, by seasons rated, for
     # development learned from the chain (`chain.learned_development`)
     moves: Mapping[int, list[Move]] = field(default_factory=dict)
+    # the same for newcomers, by recruiting band (`chain.newcomer_moves`)
+    newcomer_moves: Mapping[str, list[Move]] = field(default_factory=dict)
+    # transfers' moves (`chain.transfer_moves`), each player's team the last
+    # season he played, and each season's teams' season-end nets
+    transfer_moves: list[TransferMove] = field(default_factory=list)
+    last_team: Mapping[str, str] = field(default_factory=dict)
+    levels: Mapping[int, Mapping[str, float]] = field(default_factory=dict)
+
+
+def team_levels(design: Design, b: np.ndarray, weight: np.ndarray) -> dict[str, float]:
+    """Each team's net per possession under `b` at its players' shares of
+    `weight`'s possessions (`chain.possession_shares`): its players' columns,
+    its column and its conference's (`team_ratings.team_sides`)."""
+    shares = possession_shares(design, weight)
+    by_team: dict[str, dict[str, float]] = {}
+    for i, p in enumerate(design.players):
+        if shares.team[i] >= 0:
+            by_team.setdefault(design.teams[shares.team[i]], {})[p] = float(
+                shares.share[i]
+            )
+    return {t: sum(team_sides(design, b, t, s)) for t, s in by_team.items()}
+
+
+def season_teams(design: Design, weight: np.ndarray) -> dict[str, str]:
+    """Each player's team over `weight`'s possessions (`chain.possession_shares`)."""
+    shares = possession_shares(design, weight)
+    return {
+        p: design.teams[shares.team[i]]
+        for i, p in enumerate(design.players)
+        if shares.team[i] >= 0
+    }
 
 
 def _chain_fits(
@@ -1930,6 +1968,17 @@ def _chain_fits(
             step = {**step, **learned_development(moves)}
         return step
 
+    learn_newcomers = settings.newcomer_source == "chain"
+    learn_transfers = settings.transfer_source == "chain"
+    new_moves: dict[str, list[Move]] = {
+        band: list(seen) for band, seen in getattr(resume, "newcomer_moves", {}).items()
+    }
+    moved: list[TransferMove] = list(getattr(resume, "transfer_moves", []))
+    last_team: dict[str, str] = dict(getattr(resume, "last_team", {}))
+    levels: dict[int, dict[str, float]] = {
+        s: dict(by_team) for s, by_team in getattr(resume, "levels", {}).items()
+    }
+
     for season in range((resume.season + 1) if resume else first, last + 1):
         data = _load_chain_cache(cache, league, season)
         assert data is not None, f"no chain_weeks cache for {league} {season}"
@@ -1937,6 +1986,45 @@ def _chain_fits(
             data = conference_data(data, team_conferences(league, season))
         rows, design = data["rows"], data["design"]
         grown = grown_for(season)
+
+        # a newcomer's prior moved by his band's step, learned from the
+        # chain's newcomers of the seasons before (`chain.newcomer_moves`)
+        bands = (
+            {p: recruit_band(found.get(p), season) for p in design.players}
+            if learn_newcomers
+            else {}
+        )
+        band_step = learned_development(new_moves) if learn_newcomers else {}
+
+        def newcomer_now(p: str, s: int):
+            (mo, vo), (md, vd) = newcomer(p, s)
+            so, sd = band_step.get(bands.get(p, "unranked"), (0.0, 0.0))
+            return (mo + so, vo), (md + sd, vd)
+
+        # a transfer's step for his change of team (`chain.learned_transfer`):
+        # his team this season is the one he plays for, as the backfill's
+        # projected minutes read a roster from who played
+        teams_now = (
+            season_teams(design, rows.possessions.astype(float))
+            if learn_transfers
+            else {}
+        )
+        shifted: dict[str, tuple[float, float]] | None = None
+        fitted = learned_transfer(moved) if learn_transfers else None
+        if fitted is not None:
+            (a_o, c_o), (a_d, c_d) = fitted
+            shifted = {}
+            for p, team in teams_now.items():
+                state = states.get(p)
+                if (
+                    state is None
+                    or is_generic(p)
+                    or season - state.season > settings.gap
+                ):
+                    continue
+                tier = transfer_tier(p, team, season, state, last_team, levels)
+                if tier is not None:
+                    shifted[p] = (a_o + c_o * tier, a_d + c_d * tier)
 
         outside = _outside_teams(tables, league, season)
 
@@ -1949,7 +2037,7 @@ def _chain_fits(
                 design,
                 season,
                 states,
-                newcomer,
+                newcomer_now if learn_newcomers else newcomer,
                 box,
                 has,
                 settings,
@@ -1960,6 +2048,7 @@ def _chain_fits(
                 shares=possession_shares(design, weight)
                 if settings.role_offense or settings.role_defense or settings.credit_box
                 else None,
+                shifted=shifted,
             )
 
         if season > first:
@@ -2005,9 +2094,49 @@ def _chain_fits(
                 )
                 for n, seen in season_moves.items():
                     moves.setdefault(n, []).extend(seen)
+            # the chain's first season has no one carried into it: every
+            # veteran in it would count as a newcomer
+            if learn_newcomers and season > first:
+
+                def prior_mean(p: str) -> tuple[float, float]:
+                    (mo, _), (md, _) = newcomer(p, season)
+                    return mo, md
+
+                for band, seen in newcomer_moves(
+                    design, b, possessions, season, states, prior_mean, bands, settings
+                ).items():
+                    new_moves.setdefault(band, []).extend(seen)
+            if learn_transfers:
+                moved.extend(
+                    transfer_moves(
+                        design,
+                        b,
+                        possessions,
+                        season,
+                        states,
+                        grown,
+                        teams_now,
+                        last_team,
+                        levels,
+                        settings,
+                    )
+                )
+                levels[season] = team_levels(design, b, w)
+                last_team.update(teams_now)
             states = carry(design, b, square, possessions, season, states)
             if carried is not None and season < last:
-                carried(Carried(season, states, last_end, moves))
+                carried(
+                    Carried(
+                        season,
+                        states,
+                        last_end,
+                        moves,
+                        new_moves,
+                        moved,
+                        last_team,
+                        levels,
+                    )
+                )
     if final is not None:
         final["states"], final["last_end"] = states, last_end
         final["grown"] = grown_for(last + 1)

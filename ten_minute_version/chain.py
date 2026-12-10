@@ -137,6 +137,8 @@ from .conferences import is_conference
 from .divisions import is_generic
 from .posterior import SIGMA, Reported
 from .ratings import Design, penalties
+from .recruiting import Recruit
+from .recruiting import features as recruit_features
 
 # (mean, variance) per possession of a newcomer's offense and defense
 NewcomerSides = tuple[tuple[float, float], tuple[float, float]]
@@ -221,6 +223,17 @@ class ChainSettings:
     # `season_ratings` (`development`). `league_settings` has "chain".
     development_source: str = "ratings"
     development_min_possessions: float = 300.0
+    # Where a newcomer's prior mean starts: "prior", the newcomer prior's
+    # (`newcomers.NewcomerPrior`, learned on season_ratings, whose players
+    # carry a fifth of their team); "chain", moved by the mean move of the
+    # chain's own newcomers in his recruiting band (`recruit_band`) over the
+    # seasons before (`newcomer_moves`, `learned_development`).
+    newcomer_source: str = "prior"
+    # A transfer's step for the change in his team: "none"; "chain", a + c *
+    # tier per side, tier his new team's season-end net (the season before)
+    # less his old team's (the season he left), learned from the chain's own
+    # transfers over the seasons before (`transfer_moves`, `learned_transfer`).
+    transfer_source: str = "none"
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -474,13 +487,14 @@ def returner_moves(
     return out
 
 
-def learned_development(
-    moves: Mapping[int, Sequence[Move]], least: float = 20000.0
-) -> dict[int, tuple[float, float]]:
+def learned_development[K](
+    moves: Mapping[K, Sequence[Move]], least: float = 20000.0
+) -> dict[K, tuple[float, float]]:
     """Each seasons-rated count's possession-weighted mean move (offense,
     defense) per possession: the development step, as `development` gives
     it. A count with under `least` possessions behind it is left out, for
-    `development`'s step to stand in."""
+    `development`'s step to stand in. Any key works the same way: a
+    newcomer's recruiting band, for `newcomer_moves`."""
     out = {}
     for n, found in moves.items():
         a = np.array(found, float).reshape(-1, 3)
@@ -491,6 +505,137 @@ def learned_development(
                 float(a[:, 1] @ a[:, 2] / total),
             )
     return out
+
+
+def recruit_band(recruit: Recruit | None, season: int) -> str:
+    """A newcomer's recruiting band in `season`, as the newcomer prior reads
+    a recruit (of this class or last, `recruiting.features`): "top25",
+    "ranked" (26-100) or "unranked"."""
+    if recruit is None or recruit_features(recruit, season)[0] == 0:
+        return "unranked"
+    return "top25" if recruit.rank <= 25 else "ranked"
+
+
+def newcomer_moves(
+    design: Design,
+    b: np.ndarray,
+    possessions: np.ndarray,
+    season: int,
+    states: Mapping[str, PlayerState],
+    prior: Callable[[str], tuple[float, float]],
+    bands: Mapping[str, str],
+    settings: ChainSettings,
+) -> dict[str, list[Move]]:
+    """The season's newcomers' moves by recruiting band (`bands`, unranked if
+    missing): every player the chain started at the newcomer prior (no state
+    within `gap`) who was on the floor for at least
+    `development_min_possessions` of the season's offense, from that prior's
+    mean (`prior`, offense and defense) to the season-end fit `b`."""
+    out: dict[str, list[Move]] = {}
+    for i, p in enumerate(design.players):
+        state = states.get(p)
+        if (
+            is_generic(p)
+            or (state is not None and season - state.season <= settings.gap)
+            or possessions[2 * i] < settings.development_min_possessions
+        ):
+            continue
+        o, d = prior(p)
+        out.setdefault(bands.get(p, "unranked"), []).append(
+            (float(b[2 * i] - o), float(b[2 * i + 1] - d), float(possessions[2 * i]))
+        )
+    return out
+
+
+#: A transfer's move over a season: (tier, offense move, defense move,
+#: possessions), tier per possession.
+TransferMove = tuple[float, float, float, float]
+
+
+def transfer_tier(
+    player: str,
+    team: str,
+    season: int,
+    state: PlayerState,
+    last_team: Mapping[str, str],
+    levels: Mapping[int, Mapping[str, float]],
+) -> float | None:
+    """A transfer's change of team strength, per possession: `team`'s
+    season-end net the season before less his old team's in the season he
+    last played (`levels`, by season and team); None for a player who stayed
+    or whose teams' levels aren't known."""
+    old = last_team.get(player)
+    if old is None or old == team:
+        return None
+    new_level = levels.get(season - 1, {}).get(team)
+    old_level = levels.get(state.season, {}).get(old)
+    if new_level is None or old_level is None:
+        return None
+    return new_level - old_level
+
+
+def transfer_moves(
+    design: Design,
+    b: np.ndarray,
+    possessions: np.ndarray,
+    season: int,
+    states: Mapping[str, PlayerState],
+    grown: Mapping[int, tuple[float, float]],
+    teams: Mapping[str, str],
+    last_team: Mapping[str, str],
+    levels: Mapping[int, Mapping[str, float]],
+    settings: ChainSettings,
+) -> list[TransferMove]:
+    """The season's transfers' moves: every returner (within `gap`) on a
+    different team (`teams`, this season's) from his last (`last_team`) with
+    both teams' levels known and at least `development_min_possessions` on
+    the floor, from his carried columns plus his development step (`grown`)
+    to the season-end fit `b`, with his `transfer_tier`."""
+    out: list[TransferMove] = []
+    for i, p in enumerate(design.players):
+        state, team = states.get(p), teams.get(p)
+        if (
+            state is None
+            or team is None
+            or is_generic(p)
+            or season - state.season > settings.gap
+            or possessions[2 * i] < settings.development_min_possessions
+        ):
+            continue
+        tier = transfer_tier(p, team, season, state, last_team, levels)
+        if tier is None:
+            continue
+        step = grown.get(min(state.seasons, 3), (0.0, 0.0))
+        if not settings.development:
+            step = (0.0, 0.0)
+        out.append(
+            (
+                tier,
+                float(b[2 * i] - state.offense - step[0]),
+                float(b[2 * i + 1] - state.defense - step[1]),
+                float(possessions[2 * i]),
+            )
+        )
+    return out
+
+
+def learned_transfer(
+    moves: Sequence[TransferMove], least: float = 20000.0
+) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """Per side, (a, c) of the possession-weighted least squares move = a + c
+    * tier over `moves`: a transfer's step is a + c * his tier. None with
+    under `least` possessions behind it."""
+    m = np.array(moves, float).reshape(-1, 4)
+    w = m[:, 3]
+    if w.sum() < least:
+        return None
+    x = np.column_stack([np.ones(len(m)), m[:, 0]])
+    xtw = (x * w[:, None]).T
+    fit = [np.linalg.solve(xtw @ x, xtw @ m[:, k]) for k in (1, 2)]
+    return (
+        (float(fit[0][0]), float(fit[0][1])),
+        (float(fit[1][0]), float(fit[1][1])),
+    )
 
 
 def baseline_priors(design: Design, box: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -512,11 +657,13 @@ def chained_priors(
     end: bool = False,
     outside: Collection[str] = frozenset(),
     shares: Shares | None = None,
+    shifted: Mapping[str, tuple[float, float]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """(prior mean, penalty) for every column of `design` in `season`: see
     the module's docstring. `box` is the box-score prior from the games so
     far and `has_box` which players have one; `grown` is `development`;
-    `last` the last season's end. Its baseline and home edge are
+    `shifted` a returner's further step, if any (a transfer's,
+    `learned_transfer`); `last` the last season's end. Its baseline and home edge are
     unpenalised, so they're their prior only until a game touches them --
     but before the first game, without them, every prediction is at no home
     edge. A team starts at `program` of its last column. `end` is the
@@ -556,7 +703,9 @@ def chained_priors(
             step = (grown or {}).get(min(state.seasons, 3), (0.0, 0.0))
             if not settings.development or generic:
                 step = (0.0, 0.0)
-            mean[o], mean[d] = state.offense + step[0], state.defense + step[1]
+            further = (shifted or {}).get(p, (0.0, 0.0)) if not generic else (0.0, 0.0)
+            mean[o] = state.offense + step[0] + further[0]
+            mean[d] = state.defense + step[1] + further[1]
             var[o] = state.var_offense + drift * gap
             var[d] = state.var_defense + drift * gap
         else:

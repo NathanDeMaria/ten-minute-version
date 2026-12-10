@@ -18,13 +18,19 @@ from .chain import (
     development,
     league_settings,
     learned_development,
+    learned_transfer,
+    newcomer_moves,
     possession_shares,
+    recruit_band,
     returner_moves,
     role_shift,
+    transfer_moves,
+    transfer_tier,
 )
 from .context import GameContext, Team
 from .posterior import Reported
 from .ratings import Design, Rows
+from .recruiting import Recruit
 
 
 def _design() -> tuple[Rows, Design]:
@@ -245,6 +251,99 @@ def test_learned_development_is_the_possession_weighted_move_by_seasons():
     # too few possessions behind it: left for `development` to stand in
     assert 2 not in learned
     assert learned_development(moves, least=0.0)[2] == (0.05, 0.05)
+
+
+def test_recruit_bands_read_a_recruit_as_the_newcomer_prior_does():
+    assert recruit_band(Recruit("x", 2024, 10, 0), 2024) == "top25"
+    assert recruit_band(Recruit("x", 2023, 60, 0), 2024) == "ranked"
+    # a class more than a season back isn't a newcomer's recruiting any more
+    assert recruit_band(Recruit("x", 2020, 10, 0), 2024) == "unranked"
+    assert recruit_band(None, 2024) == "unranked"
+
+
+def test_newcomer_moves_are_from_the_prior_by_band():
+    rows, design = _design()
+    b = np.zeros(design.columns)
+    b[design.player_column(design.players.index("new"), "offense")] = 0.01
+    states = {"old": PlayerState(2023, 0.0, 0.0, 1e-4, 1e-4, 1)}
+    possessions = design.column_squares(rows.possessions)
+    settings = replace(SETTINGS, development_min_possessions=1.0)
+    moved = newcomer_moves(
+        design,
+        b,
+        possessions,
+        2024,
+        states,
+        lambda p: (0.002, -0.001),
+        {"new": "top25"},
+        settings,
+    )
+    assert np.allclose(moved["top25"], [(0.008, 0.001, possessions[2])])
+    # a returner isn't a newcomer; the rest are unranked
+    assert len(moved["unranked"]) == len(design.players) - 2
+
+
+def test_a_transfers_tier_is_his_new_teams_level_less_his_old_ones():
+    state = PlayerState(2023, 0.0, 0.0, 1e-4, 1e-4, 2)
+    levels = {2023: {"X": 0.05}, 2024: {"H": 0.12}}
+    tier = transfer_tier("p", "H", 2025, state, {"p": "X"}, levels)
+    assert tier is not None and np.isclose(tier, 0.07)
+    assert transfer_tier("p", "X", 2025, state, {"p": "X"}, levels) is None
+    assert transfer_tier("p", "A", 2025, state, {"p": "X"}, levels) is None
+    assert transfer_tier("q", "H", 2025, state, {"p": "X"}, levels) is None
+
+
+def test_transfer_moves_are_from_carried_plus_development():
+    rows, design = _design()
+    b = np.zeros(design.columns)
+    b[design.player_column(design.players.index("old"), "offense")] = 0.03
+    states = {"old": PlayerState(2024, 0.01, 0.0, 1e-4, 1e-4, 1)}
+    possessions = design.column_squares(rows.possessions)
+    settings = replace(SETTINGS, development_min_possessions=1.0)
+    moved = transfer_moves(
+        design,
+        b,
+        possessions,
+        2025,
+        states,
+        {1: (0.002, 0.0)},
+        {"old": "H"},
+        {"old": "X"},
+        {2024: {"X": 0.0, "H": 0.1}},
+        settings,
+    )
+    assert len(moved) == 1
+    tier, o, d, _ = moved[0]
+    assert np.isclose(tier, 0.1) and np.isclose(o, 0.03 - 0.01 - 0.002) and d == 0.0
+
+
+def test_learned_transfer_is_the_weighted_line_through_the_moves():
+    tiers = np.array([-0.2, -0.1, 0.0, 0.1, 0.2])
+    moves = [(t, 0.01 - 0.5 * t, 0.0, 10000.0) for t in tiers]
+    fitted = learned_transfer(moves)
+    assert fitted is not None
+    (a_o, c_o), (a_d, c_d) = fitted
+    assert np.allclose((a_o, c_o, a_d, c_d), (0.01, -0.5, 0.0, 0.0))
+    assert learned_transfer(moves[:1]) is None
+
+
+def test_a_shifted_returner_starts_further_on():
+    rows, design = _design()
+    states = {"old": PlayerState(2023, 0.02, 0.01, 1e-4, 1e-4, 1)}
+    no_box = np.zeros(len(design.players), bool)
+    args = (design, 2024, states, _newcomer, np.zeros(design.columns), no_box, SETTINGS)
+    plain, plain_pen = chained_priors(*args)
+    mean, pen = chained_priors(
+        *args, shifted={"old": (-0.01, 0.005), "new": (1.0, 1.0)}
+    )
+    o = design.player_column(design.players.index("old"), "offense")
+    assert np.isclose(mean[o], plain[o] - 0.01) and np.isclose(
+        mean[o + 1], plain[o + 1] + 0.005
+    )
+    # a newcomer has no carried rating to shift
+    n = design.player_column(design.players.index("new"), "offense")
+    assert mean[n] == plain[n]
+    assert np.array_equal(pen, plain_pen)
 
 
 def test_league_settings_learn_development_from_the_chain():

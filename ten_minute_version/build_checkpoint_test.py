@@ -40,3 +40,22 @@ def test_a_save_keeps_the_returners_moves_and_an_old_one_has_none(tmp_path):
     saved = _load_checkpoint(path, KEY)
     assert saved is not None and saved["carried"].moves == {1: [(0.01, 0.0, 400.0)]}
     assert Carried(2019, {}, SeasonEnd()).moves == {}
+
+
+def test_a_save_keeps_newcomers_and_transfers(tmp_path):
+    path = str(tmp_path / "save.pkl")
+    carried = Carried(
+        2019,
+        {},
+        SeasonEnd(),
+        {},
+        {"top25": [(-0.03, 0.0, 500.0)]},
+        [(0.1, -0.004, 0.0, 600.0)],
+        {"p": "H"},
+        {2019: {"H": 0.1}},
+    )
+    _save_checkpoint(path, {**KEY, "carried": carried, "found": []})
+    saved = _load_checkpoint(path, KEY)
+    assert saved is not None and saved["carried"] == carried
+    old = Carried(2019, {}, SeasonEnd())
+    assert old.newcomer_moves == {} and old.transfer_moves == [] and old.levels == {}
