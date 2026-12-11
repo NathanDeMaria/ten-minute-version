@@ -68,22 +68,31 @@ class Floor:
     defense_team: np.ndarray
     home_team: Mapping[str, str]  # game -> team, and away
     away_team: Mapping[str, str]
+    # each row's score margin, either way, before its stint (`row_margins`)
+    margin: np.ndarray
+    entry_offense: np.ndarray  # whether an entry is on its row's offense
+    game_ids: list[str]
+    row_game: np.ndarray  # each row's index into `game_ids`
 
     @classmethod
     def build(cls, rows: Rows) -> Floor:
-        row, pair, weight = [], [], []
+        row, pair, weight, offense = [], [], [], []
         pair_at: dict[tuple[str, str], int] = {}
         for i in range(len(rows)):
-            for five, weights, team in (
-                (rows.offense[i], rows.offense_weights[i], rows.offense_team[i]),
-                (rows.defense[i], rows.defense_weights[i], rows.defense_team[i]),
+            for five, weights, team, on_offense in (
+                (rows.offense[i], rows.offense_weights[i], rows.offense_team[i], True),
+                (rows.defense[i], rows.defense_weights[i], rows.defense_team[i], False),
             ):
                 for p, w in zip(five, weights):
                     row.append(i)
                     pair.append(pair_at.setdefault((team, p), len(pair_at)))
                     weight.append(w)
+                    offense.append(on_offense)
         teams = sorted({t for t in (*rows.offense_team, *rows.defense_team) if t})
         team_at = {t: j for j, t in enumerate(teams)}
+        game_ids, row_game = np.unique(
+            np.asarray(rows.game_id, str), return_inverse=True
+        )
         home: dict[str, str] = {}
         away: dict[str, str] = {}
         for g, offense_home, team in zip(
@@ -101,22 +110,50 @@ class Floor:
             np.array([team_at.get(t, -1) for t in rows.defense_team]),
             home,
             away,
+            row_margins(rows),
+            np.array(offense, bool),
+            game_ids.tolist(),
+            row_game,
         )
 
     def _team_sum(self, values: np.ndarray, side: np.ndarray) -> np.ndarray:
         keep = side >= 0
         return np.bincount(side[keep], weights=values[keep], minlength=len(self.teams))
 
-    def shares(self, played: np.ndarray) -> dict[str, dict[str, float]]:
+    def shares(
+        self,
+        played: np.ndarray,
+        margin: float | None = None,
+        half_life: float | None = None,
+        day: Mapping[str, date] | None = None,
+    ) -> dict[str, dict[str, float]]:
         """Each team's players' shares of its possessions (both ends) in the
-        `played` rows."""
+        `played` rows: only the rows begun within `margin` points, if given
+        (`row_margins`); and each of a team's games weighted by how recent
+        it is, halving every `half_life` of its games back (ordered by
+        `day`), if given."""
         weight = self.rows.possessions * played
-        on_floor = self._team_sum(weight, self.offense_team) + self._team_sum(
-            weight, self.defense_team
-        )
+        if margin is not None:
+            weight = weight * (self.margin <= margin)
+        if half_life is None:
+            on_floor = self._team_sum(weight, self.offense_team) + self._team_sum(
+                weight, self.defense_team
+            )
+            entry = weight[self.entry_row]
+        else:
+            if day is None:
+                raise ValueError("weighting games by recency needs their days")
+            offense, defense = self._recency(played, half_life, day)
+            on_floor = self._team_sum(
+                weight * offense, self.offense_team
+            ) + self._team_sum(weight * defense, self.defense_team)
+            entry = np.where(
+                self.entry_offense, offense[self.entry_row], defense[self.entry_row]
+            )
+            entry = entry * weight[self.entry_row]
         on = np.bincount(
             self.entry_pair,
-            weights=self.entry_weight * weight[self.entry_row],
+            weights=self.entry_weight * entry,
             minlength=len(self.pairs),
         )
         team_at = {t: j for j, t in enumerate(self.teams)}
@@ -136,6 +173,37 @@ class Floor:
                     seen[team].add(g)
         return {t: len(gs) for t, gs in seen.items()}
 
+    def _recency(
+        self, played: np.ndarray, half_life: float, day: Mapping[str, date]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Each row's weight for its offense's team and its defense's: its
+        game's, halving every `half_life` of that team's `played` games
+        back from its last (1)."""
+        order = sorted(
+            np.unique(self.row_game[played.astype(bool)]).tolist(),
+            key=lambda k: (day[self.game_ids[k]], self.game_ids[k]),
+        )
+        sides = (self.home_team, self.away_team)
+        back = np.zeros((2, len(self.game_ids)))
+        seen: dict[str, int] = defaultdict(int)
+        for k in order:
+            for side, teams in enumerate(sides):
+                team = teams.get(self.game_ids[k])
+                if team:
+                    back[side, k] = seen[team]
+                    seen[team] += 1
+        weight = np.zeros((2, len(self.game_ids)))
+        for k in order:
+            for side, teams in enumerate(sides):
+                team = teams.get(self.game_ids[k])
+                if team:
+                    weight[side, k] = 0.5 ** (
+                        (seen[team] - 1 - back[side, k]) / half_life
+                    )
+        home, away = weight[0][self.row_game], weight[1][self.row_game]
+        offense_home = self.rows.offense_home.astype(bool)
+        return np.where(offense_home, home, away), np.where(offense_home, away, home)
+
     def pace(self, played: np.ndarray) -> dict[str, float]:
         """Each team's possessions per game, on offense, in the `played` rows."""
         possessions = self._team_sum(self.rows.possessions * played, self.offense_team)
@@ -144,6 +212,29 @@ class Floor:
             for t, n in self.games(played).items()
             if n
         }
+
+
+def row_margins(rows: Rows) -> np.ndarray:
+    """Each row's score margin, either way, before it: the points its game's
+    earlier stints scored, home less away -- an estimated game's possessions
+    by their number, as its stints. The rows' own points, so a game's stint
+    rows and estimated possessions read the same way."""
+    n = len(rows)
+    if not n:
+        return np.zeros(0)
+    stint = np.zeros(n, int)
+    for (_, number, _), i in rows.index.items():
+        stint[i] = number
+    _, game = np.unique(rows.game_id.astype(str), return_inverse=True)
+    # one key per (game, stint), in game then stint order
+    span = int(stint.max()) + 1
+    keys, at = np.unique(game.astype(np.int64) * span + stint, return_inverse=True)
+    signed = np.where(rows.offense_home, rows.points, -rows.points)
+    scored = np.bincount(at, weights=signed, minlength=len(keys))
+    before = np.cumsum(scored) - scored
+    key_game = keys // span
+    before = before - before[np.searchsorted(key_game, key_game, side="left")]
+    return np.abs(before[at])
 
 
 # Games' worth of a team's prior pace (last season's, else the league's)

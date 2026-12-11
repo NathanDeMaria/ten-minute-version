@@ -27,6 +27,7 @@ from .team_ratings_test import _rows
 
 FIVE = {"s1": 1.0, "s2": 1.0, "s3": 1.0, "s4": 1.0, "s5": 1.0}
 DAYS = {"g1": date(2025, 11, 4), "g2": date(2025, 11, 6)}
+HOME5 = ("h1", "h2", "h3", "h4", "h5")
 
 
 def _games(shares: list[Shares], blowout: list[bool] | None = None) -> TeamGames:
@@ -40,6 +41,25 @@ def test_a_games_shares_are_its_own():
     assert shares[("g1", "H")]["h5"] == pytest.approx(0.6)
     assert shares[("g1", "H")]["h6"] == pytest.approx(0.4)
     assert sum(shares[("g1", "A")].values()) == pytest.approx(5.0)
+
+
+def test_a_games_close_shares_count_the_rows_begun_within_the_margin():
+    close = game_shares(Floor.build(_rows()), margin=0)
+    assert close[("g1", "H")] == {p: pytest.approx(1.0) for p in HOME5}
+
+
+def test_a_recent_share_reads_the_counted_minutes_and_a_role_all_of_them():
+    games = SeasonGames.build(Floor.build(_rows()), DAYS, margin=0).before(
+        "H", date(2025, 11, 5)
+    )
+    assert recent_share("h5", games) == pytest.approx(0.6)
+    assert recent_share("h5", games, counted=True) == pytest.approx(1.0)
+    assert recent_share("h6", games, counted=True) == pytest.approx(0.0)
+    healthy = healthy_shares({"h5": 0.6, "h6": 0.4}, games)
+    assert healthy == {"h5": pytest.approx(1.0), "h6": pytest.approx(0.0)}
+    every = SeasonGames.build(Floor.build(_rows()), DAYS).before("H", date(2025, 11, 5))
+    assert every.counted is None
+    assert recent_share("h5", every, counted=True) == pytest.approx(0.6)
 
 
 def test_a_season_is_sliced_at_the_day():

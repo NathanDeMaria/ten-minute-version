@@ -73,6 +73,55 @@ def test_only_the_played_rows_count():
     assert "G" not in floor.shares(first)
 
 
+def test_a_rows_margin_is_its_games_points_before_its_stint():
+    floor = Floor.build(_rows())
+    # g1's first stint: home scores 7, away 6; g2 starts level
+    assert floor.margin.tolist() == [0, 0, 1, 1, 0, 0]
+
+
+def test_a_margin_counts_only_the_rows_begun_within_it():
+    rows = _rows()
+    floor = Floor.build(rows)
+    every = np.ones(len(rows), bool)
+    close = floor.shares(every, margin=0)
+    assert close["H"]["h5"] == pytest.approx(1.0) and "h6" not in close["H"]
+    assert sum(close["H"].values()) == pytest.approx(5.0)
+    assert floor.shares(every, margin=1) == floor.shares(every)
+
+
+def _two_games() -> tuple[Rows, dict[str, date]]:
+    """H hosts A twice: h5 plays all of the first, h6 all of the second."""
+    keys = ("game_id", "stint", "offense_side", "offense_players", "defense_players")
+    stints = [
+        dict(zip(keys, (g, 1, side, five if side == "home" else AWAY, AWAY if side == "home" else five)))
+        | {"possessions": 5, "points": 5}
+        for g, five in (("g1", HOME), ("g3", BENCH))
+        for side in ("home", "away")
+    ]  # fmt: skip
+    team = lambda t: Team(t, t, None, None, True)  # noqa: E731
+    contexts = {
+        g: GameContext(g, False, False, team("H"), team("A")) for g in ("g1", "g3")
+    }
+    days = {"g1": date(2025, 11, 3), "g3": date(2025, 11, 5)}
+    return Rows.build(pa.Table.from_pylist(stints), contexts), days
+
+
+def test_recency_weighs_a_teams_later_games_more():
+    rows, days = _two_games()
+    floor = Floor.build(rows)
+    every = np.ones(len(rows), bool)
+    even = floor.shares(every)
+    assert even["H"]["h5"] == pytest.approx(0.5)
+    recent = floor.shares(every, half_life=1.0, day=days)
+    assert recent["H"]["h5"] == pytest.approx(1 / 3)
+    assert recent["H"]["h6"] == pytest.approx(2 / 3)
+    assert sum(recent["H"].values()) == pytest.approx(5.0)
+    first = np.array([g == "g1" for g in rows.game_id])
+    assert floor.shares(first, half_life=1.0, day=days)["H"]["h5"] == pytest.approx(1.0)
+    with pytest.raises(ValueError):
+        floor.shares(every, half_life=1.0)
+
+
 def test_a_team_is_as_played_else_as_projected_else_generic():
     played = {"H": {"h1": 5.0}}
     projected = {"H": {"h2": 5.0}, "A": {"a1": 5.0}}

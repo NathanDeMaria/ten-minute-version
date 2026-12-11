@@ -136,13 +136,19 @@ OUT_CHANCE: Mapping[str, Mapping[str, Mapping[str, float]]] = {
 }  # fmt: skip
 
 
-def game_shares(floor: Floor) -> dict[tuple[str, str], dict[str, float]]:
+def game_shares(
+    floor: Floor, margin: float | None = None
+) -> dict[tuple[str, str], dict[str, float]]:
     """(game, team) -> each player's share of the team's floor time in that
-    game, a team's adding up to five, as `Floor.shares` does over many."""
+    game, a team's adding up to five, as `Floor.shares` does over many: of
+    the rows begun within `margin` points alone, if given."""
     rows = floor.rows
+    possessions = rows.possessions
+    if margin is not None:
+        possessions = possessions * (floor.margin <= margin)
     team_possessions: dict[tuple[str, str], float] = defaultdict(float)
     for g, offense, defense, n in zip(
-        rows.game_id, rows.offense_team, rows.defense_team, rows.possessions
+        rows.game_id, rows.offense_team, rows.defense_team, possessions
     ):
         for team in (offense, defense):
             if team:
@@ -151,7 +157,7 @@ def game_shares(floor: Floor) -> dict[tuple[str, str], dict[str, float]]:
         lambda: defaultdict(float)
     )
     games = rows.game_id[floor.entry_row]
-    weights = floor.entry_weight * rows.possessions[floor.entry_row]
+    weights = floor.entry_weight * possessions[floor.entry_row]
     for g, k, weight in zip(games, floor.entry_pair, weights):
         team, player = floor.pairs[k]
         if team and weight > 0:
@@ -159,6 +165,7 @@ def game_shares(floor: Floor) -> dict[tuple[str, str], dict[str, float]]:
     return {
         key: {p: v / team_possessions[key] for p, v in players.items()}
         for key, players in on.items()
+        if team_possessions[key] > 0
     }
 
 
@@ -174,6 +181,9 @@ class TeamGames:
     # off: who plays when p sits
     with_on: np.ndarray
     with_off: np.ndarray
+    # each game's shares over the minutes that count toward a player's
+    # recent share (`SeasonGames.build`'s margin), where they're not all
+    counted: list[Shares] | None = None
 
     def substitutes(self, players: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
         """For `players` (in that order): how each one's minutes split among
@@ -216,11 +226,18 @@ class SeasonGames:
     # each team's on/off counts summed through each of its games
     with_on: Mapping[str, np.ndarray]
     with_off: Mapping[str, np.ndarray]
+    counted: Mapping[str, list[Shares]] | None = None
 
     @classmethod
-    def build(cls, floor: Floor, day: Mapping[str, date]) -> SeasonGames:
+    def build(
+        cls, floor: Floor, day: Mapping[str, date], margin: float | None = None
+    ) -> SeasonGames:
+        """The season's games; a player's recent share (`recent_share`)
+        counts only the rows begun within `margin` points, if given --
+        who'll play the next game, not who played out a blowout."""
         rows = floor.rows
         per_game = game_shares(floor)
+        close = None if margin is None else game_shares(floor, margin)
         margin: dict[str, float] = defaultdict(float)
         lines: dict[tuple[str, str], list[tuple[float, list[str], list[float]]]] = (
             defaultdict(list)
@@ -273,7 +290,13 @@ class SeasonGames:
             roster[team] = players
             with_on[team] = on_sum
             with_off[team] = off_sum
-        return cls(games, days, shares, blowout, roster, with_on, with_off)
+        counted: dict[str, list[Shares]] | None = None
+        if close is not None:
+            counted = {
+                team: [close.get((g, team), {}) for g in gs]
+                for team, gs in games.items()
+            }
+        return cls(games, days, shares, blowout, roster, with_on, with_off, counted)
 
     def before(self, team: str, day: date) -> TeamGames:
         """`team`'s games before `day`."""
@@ -287,6 +310,7 @@ class SeasonGames:
             self.roster[team],
             self.with_on[team][k - 1] if k else np.zeros((n, n)),
             self.with_off[team][k - 1] if k else np.zeros((n, n)),
+            None if self.counted is None else self.counted[team][:k],
         )
 
 
@@ -342,13 +366,16 @@ def out_chance(league: str, player: str, games: TeamGames) -> float:
     return rates.get(part or "any", rates["any"])
 
 
-def recent_share(player: str, games: TeamGames) -> float | None:
+def recent_share(player: str, games: TeamGames, counted: bool = False) -> float | None:
     """His share over a team's games so far, each game's weight halving every
     `HALF_LIFE` games back and a blowout's at `BLOWOUT_WEIGHT` -- whose
-    minutes the walk-ons played -- a game he missed counting as none."""
+    minutes the walk-ons played -- a game he missed counting as none. Over
+    each game's counted minutes alone (`TeamGames.counted`), if asked and
+    there are any; his role (`role`) reads all of them."""
     if not games.shares:
         return None
-    past = np.array([g.get(player, 0.0) for g in games.shares])
+    by_game = games.counted if counted and games.counted is not None else games.shares
+    past = np.array([g.get(player, 0.0) for g in by_game])
     weights = 0.5 ** (np.arange(len(past))[::-1] / HALF_LIFE)
     weights = weights * np.where(games.blowout, BLOWOUT_WEIGHT, 1.0)
     return float(np.average(past, weights=weights))
@@ -360,7 +387,7 @@ def healthy_shares(expected: Shares, games: TeamGames) -> Shares:
     a rotation as it has lately been, not as it was in November."""
     tilted = {}
     for player, share in expected.items():
-        recent = recent_share(player, games)
+        recent = recent_share(player, games, counted=True)
         tilted[player] = recent if recent is not None and share > 0 else share
     total, kept = sum(expected.values()), sum(tilted.values())
     if kept <= 0:

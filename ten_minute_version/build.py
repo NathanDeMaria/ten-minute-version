@@ -2337,6 +2337,8 @@ def team_ratings(
     settings: Mapping | None = None,
     absent_own: float | None = None,
     absent_box: float | None = None,
+    share_margin: float | None = None,
+    share_half_life: float | None = None,
 ):
     """
     Every team's rating as of each week's cut in every season after
@@ -2366,6 +2368,11 @@ def team_ratings(
     lineups `chain` scores -- which a role change can't be judged on.
     `absent_own` and `absent_box` value a missing player in the available
     net (`_available`); `ABSENT`'s for the league unless given.
+
+    `share_margin` and `share_half_life` choose which of a team's minutes
+    so far count toward its players' shares (`Floor.shares`): only those
+    begun within that many points, and each game weighted by how recent it
+    is. Neither by default: every minute, every game alike.
     """
     default_own, default_box = ABSENT[league]
     absent_own = default_own if absent_own is None else absent_own
@@ -2425,6 +2432,10 @@ def team_ratings(
         "settings": dict(settings or {}),
         "absent": [absent_own, absent_box],
     }
+    if share_margin is not None:
+        key["share_margin"] = share_margin
+    if share_half_life is not None:
+        key["share_half_life"] = share_half_life
     saved = _load_checkpoint(checkpoint, key)
     if saved is not None:
         found = saved["found"]
@@ -2456,7 +2467,7 @@ def team_ratings(
             projected = projected_shares(fit.season)
             names = team_names(fit.season)
             day = fit.data["day"]
-            season_games = SeasonGames.build(floor, day)
+            season_games = SeasonGames.build(floor, day, share_margin)
             row_day = np.array([day[g] for g in floor.rows.game_id], object)
         assert floor is not None and season_games is not None
         week = fit.data["weeks"][fit.week]
@@ -2490,7 +2501,7 @@ def team_ratings(
             pace = floor.pace(train)
             games = floor.games(train)
             typical = float(np.mean(list((pace or last_pace or {"": 68.0}).values())))
-            observed = floor.shares(train)
+            observed = floor.shares(train, share_margin, share_half_life, day)
             found += team_rating_rows(
                 league,
                 fit.season,
