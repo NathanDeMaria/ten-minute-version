@@ -60,3 +60,5 @@ def test_a_kit_pickled_before_kits_carried_a_process_fit_reads_none():
     # what unpickling an old kit leaves: every field but the new one
     old.__dict__.update({"league": "mens", "season": 2026})
     assert pickle.loads(pickle.dumps(old)).process is None
+    # nor transfers: its transfers start at their own columns
+    assert pickle.loads(pickle.dumps(old)).transfers is None

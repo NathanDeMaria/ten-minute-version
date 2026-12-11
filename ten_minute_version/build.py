@@ -60,14 +60,18 @@ from ten_minute_version.chain import (
     Move,
     PlayerState,
     SeasonEnd,
+    TransferMove,
+    TransferPrior,
     baseline_priors,
     carry,
     chained_priors,
     chained_table,
     league_settings,
     learned_development,
+    learned_transfer,
     possession_shares,
     returner_moves,
+    transfer_moves,
 )
 from ten_minute_version.chain import development as chain_development
 from ten_minute_version.conferences import (
@@ -215,6 +219,7 @@ from ten_minute_version.team_ratings import (
     shrunk_pace,
     team_rating_rows,
     team_shares,
+    team_sides,
 )
 
 
@@ -1869,6 +1874,36 @@ class Carried:
     # every season's returners' moves so far, by seasons rated, for
     # development learned from the chain (`chain.learned_development`)
     moves: Mapping[int, list[Move]] = field(default_factory=dict)
+    # every season's transfers' moves so far (`chain.transfer_moves`), each
+    # player's team the last season he played, and each season's teams'
+    # season-end nets (`team_levels`)
+    transfer_moves: list[TransferMove] = field(default_factory=list)
+    last_team: Mapping[str, str] = field(default_factory=dict)
+    levels: Mapping[int, Mapping[str, float]] = field(default_factory=dict)
+
+
+def team_levels(design: Design, b: np.ndarray, weight: np.ndarray) -> dict[str, float]:
+    """Each team's net per possession under `b` at its players' shares of
+    `weight`'s possessions (`chain.possession_shares`): its players' columns,
+    its column and its conference's (`team_ratings.team_sides`)."""
+    shares = possession_shares(design, weight)
+    by_team: dict[str, dict[str, float]] = {}
+    for i, p in enumerate(design.players):
+        if shares.team[i] >= 0:
+            by_team.setdefault(design.teams[shares.team[i]], {})[p] = float(
+                shares.share[i]
+            )
+    return {t: sum(team_sides(design, b, t, s)) for t, s in by_team.items()}
+
+
+def season_teams(design: Design, weight: np.ndarray) -> dict[str, str]:
+    """Each player's team over `weight`'s possessions (`chain.possession_shares`)."""
+    shares = possession_shares(design, weight)
+    return {
+        p: design.teams[shares.team[i]]
+        for i, p in enumerate(design.players)
+        if shares.team[i] >= 0
+    }
 
 
 def _chain_fits(
@@ -1930,6 +1965,24 @@ def _chain_fits(
             step = {**step, **learned_development(moves)}
         return step
 
+    learn_transfers = settings.transfer_source == "chain"
+    # a save from before saves carried transfers has none
+    moved: list[TransferMove] = list(getattr(resume, "transfer_moves", []))
+    last_team: dict[str, str] = dict(getattr(resume, "last_team", {}))
+    levels: dict[int, dict[str, float]] = {
+        s: dict(by_team) for s, by_team in getattr(resume, "levels", {}).items()
+    }
+
+    def transfers_for(season: int) -> TransferPrior:
+        """What the transfers into `season` read: the line from the chain's
+        transfers so far, and the teams and levels they came from."""
+        kept = {
+            s: by_team
+            for s, by_team in levels.items()
+            if s >= season - 1 - settings.gap
+        }
+        return TransferPrior(learned_transfer(moved), dict(last_team), kept)
+
     for season in range((resume.season + 1) if resume else first, last + 1):
         data = _load_chain_cache(cache, league, season)
         assert data is not None, f"no chain_weeks cache for {league} {season}"
@@ -1937,6 +1990,19 @@ def _chain_fits(
             data = conference_data(data, team_conferences(league, season))
         rows, design = data["rows"], data["design"]
         grown = grown_for(season)
+        # a transfer's step for his change of team: his team this season is
+        # the one he plays for, as the backfill's projected minutes read a
+        # roster from who played
+        teams_now = (
+            season_teams(design, rows.possessions.astype(float))
+            if learn_transfers
+            else {}
+        )
+        shifted = (
+            transfers_for(season).shifts(teams_now, season, states, settings)
+            if learn_transfers
+            else None
+        )
 
         outside = _outside_teams(tables, league, season)
 
@@ -1960,6 +2026,7 @@ def _chain_fits(
                 shares=possession_shares(design, weight)
                 if settings.role_offense or settings.role_defense or settings.credit_box
                 else None,
+                shifted=shifted,
             )
 
         if season > first:
@@ -2005,12 +2072,32 @@ def _chain_fits(
                 )
                 for n, seen in season_moves.items():
                     moves.setdefault(n, []).extend(seen)
+            if learn_transfers:
+                moved.extend(
+                    transfer_moves(
+                        design,
+                        b,
+                        possessions,
+                        season,
+                        states,
+                        grown,
+                        teams_now,
+                        last_team,
+                        levels,
+                        settings,
+                    )
+                )
+                levels[season] = team_levels(design, b, w)
+                last_team.update(teams_now)
             states = carry(design, b, square, possessions, season, states)
             if carried is not None and season < last:
-                carried(Carried(season, states, last_end, moves))
+                carried(
+                    Carried(season, states, last_end, moves, moved, last_team, levels)
+                )
     if final is not None:
         final["states"], final["last_end"] = states, last_end
         final["grown"] = grown_for(last + 1)
+        final["transfers"] = transfers_for(last + 1) if learn_transfers else None
 
 
 def chain(
@@ -2568,6 +2655,7 @@ def live_kit(
         _division_one(last),
         _process_fit(league, season, summaries, ratings),
         before.get("profile_end"),
+        final.get("transfers"),
     )
     _print_fit(league, season, kit.process)
     path = _kit_path(out, league, season)
@@ -2660,6 +2748,15 @@ def live(
                 shares=possession_shares(
                     design, (rows.possessions * train).astype(float)
                 ),
+                # a transfer's step, at the team he's played for
+                shifted=frozen.transfers.shifts(
+                    season_teams(design, (rows.possessions * train).astype(float)),
+                    season,
+                    frozen.states,
+                    settings,
+                )
+                if frozen.transfers is not None
+                else None,
             )
             inputs = None
             if frozen.profile is not None and (directory / "events.parquet").exists():
@@ -2761,6 +2858,10 @@ def live(
         frozen.grown,
         frozen.last_end,
         outside=frozenset(t for t in unplayed if t not in set(frozen.division_one)),
+        # a transfer's step, at the team his roster lists him on
+        shifted=frozen.transfers.shifts(dict(roster), season, frozen.states, settings)
+        if frozen.transfers is not None
+        else None,
     )
     typical = float(np.mean(list((pace or frozen.pace or {"": 68.0}).values())))
     paces = shrunk_pace(pace, games, frozen.pace, typical, teams)

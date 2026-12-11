@@ -23,7 +23,7 @@ from datetime import date
 
 import numpy as np
 
-from .chain import PlayerState, SeasonEnd
+from .chain import PlayerState, SeasonEnd, TransferPrior
 from .preseason import History, MinutesModel
 from .process import ProcessFit
 from .ratings import Design
@@ -60,6 +60,11 @@ class LiveKit:
     # targets start from (`skill_profile`); None in a kit from before it
     # carried one, whose targets then shrink each shooter's skill alone
     profile: ProfileState | None = None
+    # what this season's transfers' steps read (`chain.TransferPrior`): the
+    # line learned from every season's transfers before, each player's last
+    # team and its level; None in a kit from before it carried one, whose
+    # transfers then start at their own columns
+    transfers: TransferPrior | None = None
 
 
 def prior_design(
