@@ -6,6 +6,7 @@ import pytest
 from .availability import (
     BLOWOUT_WEIGHT,
     CAP,
+    HALF_LIFE,
     OUT_CHANCE,
     ROTATION,
     SeasonGames,
@@ -60,6 +61,15 @@ def test_a_recent_share_reads_the_counted_minutes_and_a_role_all_of_them():
     every = SeasonGames.build(Floor.build(_rows()), DAYS).before("H", date(2025, 11, 5))
     assert every.counted is None
     assert recent_share("h5", every, counted=True) == pytest.approx(0.6)
+
+
+def test_a_season_built_with_no_margin_reads_its_games_as_before():
+    season = SeasonGames.build(Floor.build(_rows()), DAYS)
+    assert season.counted is None
+    assert season.counted_blowout == BLOWOUT_WEIGHT
+    assert season.counted_half_life == HALF_LIFE
+    close = SeasonGames.build(Floor.build(_rows()), DAYS, margin=0, half_life=2.0)
+    assert close.counted_blowout == 1.0 and close.counted_half_life == 2.0
 
 
 def test_counted_minutes_take_a_blowout_whole_and_their_own_half_life():

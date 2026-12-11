@@ -250,13 +250,13 @@ class SeasonGames:
         rows = floor.rows
         per_game = game_shares(floor)
         close = None if margin is None else game_shares(floor, margin)
-        margin: dict[str, float] = defaultdict(float)
+        final: dict[str, float] = defaultdict(float)
         lines: dict[tuple[str, str], list[tuple[float, list[str], list[float]]]] = (
             defaultdict(list)
         )
         for i in range(len(rows)):
             g = rows.game_id[i]
-            margin[g] += rows.points[i] * (1 if rows.offense_home[i] else -1)
+            final[g] += rows.points[i] * (1 if rows.offense_home[i] else -1)
             for team, five, weights in (
                 (rows.offense_team[i], rows.offense[i], rows.offense_weights[i]),
                 (rows.defense_team[i], rows.defense[i], rows.defense_weights[i]),
@@ -298,7 +298,7 @@ class SeasonGames:
             games[team] = gs
             days[team] = [day[g] for g in gs]
             shares[team] = [per_game.get((g, team), {}) for g in gs]
-            blowout[team] = [abs(margin[g]) > BLOWOUT for g in gs]
+            blowout[team] = [abs(final[g]) > BLOWOUT for g in gs]
             roster[team] = players
             with_on[team] = on_sum
             with_off[team] = off_sum
