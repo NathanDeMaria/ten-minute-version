@@ -182,8 +182,11 @@ class TeamGames:
     with_on: np.ndarray
     with_off: np.ndarray
     # each game's shares over the minutes that count toward a player's
-    # recent share (`SeasonGames.build`'s margin), where they're not all
+    # recent share (`SeasonGames.build`'s margin), where they're not all,
+    # and how that share weighs the games (`recent_share`)
     counted: list[Shares] | None = None
+    counted_half_life: float = HALF_LIFE
+    counted_blowout: float = BLOWOUT_WEIGHT
 
     def substitutes(self, players: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
         """For `players` (in that order): how each one's minutes split among
@@ -227,14 +230,23 @@ class SeasonGames:
     with_on: Mapping[str, np.ndarray]
     with_off: Mapping[str, np.ndarray]
     counted: Mapping[str, list[Shares]] | None = None
+    counted_half_life: float = HALF_LIFE
+    counted_blowout: float = BLOWOUT_WEIGHT
 
     @classmethod
     def build(
-        cls, floor: Floor, day: Mapping[str, date], margin: float | None = None
+        cls,
+        floor: Floor,
+        day: Mapping[str, date],
+        margin: float | None = None,
+        half_life: float | None = None,
     ) -> SeasonGames:
-        """The season's games; a player's recent share (`recent_share`)
-        counts only the rows begun within `margin` points, if given --
-        who'll play the next game, not who played out a blowout."""
+        """The season's games. A player's recent share for the healthy team
+        (`recent_share`, counted) counts only the rows begun within `margin`
+        points, if given -- who'll play the next game, not who played out a
+        blowout -- and then a blowout game at full weight, the rows having
+        done what its weight did; and halves a game's weight every
+        `half_life` games back, if given, rather than `HALF_LIFE`."""
         rows = floor.rows
         per_game = game_shares(floor)
         close = None if margin is None else game_shares(floor, margin)
@@ -296,7 +308,18 @@ class SeasonGames:
                 team: [close.get((g, team), {}) for g in gs]
                 for team, gs in games.items()
             }
-        return cls(games, days, shares, blowout, roster, with_on, with_off, counted)
+        return cls(
+            games,
+            days,
+            shares,
+            blowout,
+            roster,
+            with_on,
+            with_off,
+            counted,
+            HALF_LIFE if half_life is None else half_life,
+            BLOWOUT_WEIGHT if margin is None else 1.0,
+        )
 
     def before(self, team: str, day: date) -> TeamGames:
         """`team`'s games before `day`."""
@@ -311,6 +334,8 @@ class SeasonGames:
             self.with_on[team][k - 1] if k else np.zeros((n, n)),
             self.with_off[team][k - 1] if k else np.zeros((n, n)),
             None if self.counted is None else self.counted[team][:k],
+            self.counted_half_life,
+            self.counted_blowout,
         )
 
 
@@ -371,13 +396,18 @@ def recent_share(player: str, games: TeamGames, counted: bool = False) -> float 
     `HALF_LIFE` games back and a blowout's at `BLOWOUT_WEIGHT` -- whose
     minutes the walk-ons played -- a game he missed counting as none. Over
     each game's counted minutes alone (`TeamGames.counted`), if asked and
-    there are any; his role (`role`) reads all of them."""
+    there are any, at its weights (`SeasonGames.build`); his role (`role`)
+    reads all of them."""
     if not games.shares:
         return None
-    by_game = games.counted if counted and games.counted is not None else games.shares
+    by_game, half_life, blowout = games.shares, HALF_LIFE, BLOWOUT_WEIGHT
+    if counted:
+        half_life, blowout = games.counted_half_life, games.counted_blowout
+        if games.counted is not None:
+            by_game = games.counted
     past = np.array([g.get(player, 0.0) for g in by_game])
-    weights = 0.5 ** (np.arange(len(past))[::-1] / HALF_LIFE)
-    weights = weights * np.where(games.blowout, BLOWOUT_WEIGHT, 1.0)
+    weights = 0.5 ** (np.arange(len(past))[::-1] / half_life)
+    weights = weights * np.where(games.blowout, blowout, 1.0)
     return float(np.average(past, weights=weights))
 
 

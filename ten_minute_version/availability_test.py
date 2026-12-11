@@ -62,6 +62,25 @@ def test_a_recent_share_reads_the_counted_minutes_and_a_role_all_of_them():
     assert recent_share("h5", every, counted=True) == pytest.approx(0.6)
 
 
+def test_counted_minutes_take_a_blowout_whole_and_their_own_half_life():
+    games = _games([{"p": 1.0}, {"p": 0.0}], [True, False])
+    assert recent_share("p", games) == pytest.approx(
+        BLOWOUT_WEIGHT * 2**-0.25 / (BLOWOUT_WEIGHT * 2**-0.25 + 1)
+    )
+    close = TeamGames(
+        games.shares,
+        games.blowout,
+        [],
+        np.zeros((0, 0)),
+        np.zeros((0, 0)),
+        games.shares,
+        1.0,
+        1.0,
+    )
+    assert recent_share("p", close, counted=True) == pytest.approx(1 / 3)
+    assert recent_share("p", close) == recent_share("p", games)
+
+
 def test_a_season_is_sliced_at_the_day():
     season = SeasonGames.build(Floor.build(_rows()), DAYS)
     assert len(season.before("A", date(2025, 11, 6)).shares) == 1  # g2 is on the day
