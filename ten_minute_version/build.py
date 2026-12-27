@@ -66,6 +66,7 @@ from ten_minute_version.chain import (
     carry,
     chained_priors,
     chained_table,
+    faced,
     league_settings,
     learned_development,
     learned_transfer,
@@ -1946,9 +1947,35 @@ def _chain_fits(
 
     def newcomer(p: str, season: int):
         r = found.get(p)
-        return newcomer_prior_.side("offense", r, season), newcomer_prior_.side(
-            "defense", r, season
-        )
+        offense = newcomer_prior_.side("offense", r, season)
+        defense = newcomer_prior_.side("defense", r, season)
+        if (
+            settings.unranked_shift
+            and not is_generic(p)
+            and (r is None or recruit_features(r, season)[0] == 0)
+        ):
+            step = settings.unranked_shift / 100
+            offense = (offense[0] + step, offense[1])
+            defense = (defense[0] + step, defense[1])
+        return offense, defense
+
+    def against(
+        design: Design,
+        box: np.ndarray,
+        has: np.ndarray,
+        weight: np.ndarray,
+        b: np.ndarray | None,
+        strength: float,
+    ) -> np.ndarray:
+        """The box-score prior for the opponents faced (`chain.faced`), at the
+        last fit `b`."""
+        if not strength or b is None or not weight.any():
+            return box
+        out = box.copy()
+        players = 2 * len(design.players)
+        shift = strength * faced(design, b, weight)
+        out[:players] += shift * np.repeat(has[: len(design.players)], 2)
+        return out
 
     states: dict[str, PlayerState] = dict(resume.states) if resume else {}
     last_end = resume.last_end if resume else SeasonEnd()
@@ -2029,16 +2056,22 @@ def _chain_fits(
                 shifted=shifted,
             )
 
+        b = None
         if season > first:
-            b = None
             # each week's games are the last week's and more: its X'WX is
             # the last week's plus the new rows'
             normal, before = None, np.zeros(len(rows), bool)
             for k, week in enumerate(data["weeks"][: weeks + 1]):
                 train = np.array([g in week["train"] for g in rows.game_id])
-                mean, pen = priors_for(
-                    week["box"], week["has_box"], rows.possessions * train
+                box = against(
+                    design,
+                    week["box"],
+                    week["has_box"],
+                    rows.possessions * train,
+                    b,
+                    settings.box_opponents_week,
                 )
+                mean, pen = priors_for(box, week["has_box"], rows.possessions * train)
                 added = weighted_gram(design, rows.possessions * (train & ~before))
                 normal = added if normal is None else normal + added
                 before = train
@@ -2053,7 +2086,10 @@ def _chain_fits(
                 )
                 yield _WeekFit(season, k, train, b, data, pen)
         w = rows.possessions.astype(float)
-        mean, pen = priors_for(data["box"], data["has_box"], w, end=True)
+        box = against(
+            design, data["box"], data["has_box"], w, b, settings.box_opponents
+        )
+        mean, pen = priors_for(box, data["has_box"], w, end=True)
         b = solve(design, data["y"], w, pen, prior=mean)
         last_end = SeasonEnd.of(design, b)
         if not carry_home:

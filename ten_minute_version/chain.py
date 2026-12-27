@@ -259,6 +259,16 @@ class ChainSettings:
     # the chain's own transfers over the seasons before (`learned_transfer`);
     # "none", no step. `league_settings` has "chain".
     transfer_source: str = "none"
+    # Added to an unranked newcomer's prior mean, per side, per 100
+    # (experiment; 0 leaves the prior as `NewcomerPrior` has it).
+    unranked_shift: float = 0.0
+    # The box-score prior is raw per-40 rates, whoever they came against.
+    # >0: each player's moves by this times the opponents he's faced
+    # (`faced`), per side: 0.2 is his fifth of what a stronger defense takes
+    # off his team (experiment; 0 is off). `box_opponents_week` is the weekly
+    # fits', `box_opponents` the season-end fit's, the one carried.
+    box_opponents: float = 0.0
+    box_opponents_week: float = 0.0
 
 
 # Each league's (role_offense, role_defense): the slopes of the held-out
@@ -369,6 +379,41 @@ def role_shift(shares: Shares, settings: ChainSettings) -> np.ndarray:
     average = np.bincount(teams, weights=weight * below) / np.maximum(total, 1e-12)
     out = np.zeros(len(shares.share))
     out[played] = below - average[teams]
+    return out
+
+
+# What `priors.box_profile` steadies a player's rates by (40 minutes).
+_STEADYING_POSSESSIONS = 70.0
+
+
+def faced(design: Design, b: np.ndarray, weight: np.ndarray) -> np.ndarray:
+    """
+    Per column of `design`'s players (offense, defense interleaved), how good
+    the opponents he's faced are at a fit `b`, per possession, over the rows
+    `weight` counts: for his offense the defense of the lineups he scored
+    against, for his defense the offense of the ones he guarded -- their
+    players, team and conference -- less the average faced, pulled toward 0 by
+    `_STEADYING_POSSESSIONS` as his box-score rates are. 0 for a player who
+    hasn't played, or a generic one.
+    """
+    players = len(design.players)
+    rated = 2 * players + 2 * len(design.teams)
+    x = design.matrix.tocsc()
+    # a row's offense columns are +, its defense columns -
+    scored = np.asarray(x[:, 0:rated:2] @ b[0:rated:2]).ravel()
+    kept_off = -np.asarray(x[:, 1:rated:2] @ b[1:rated:2]).ravel()
+    out = np.zeros(2 * players)
+    real = ~np.array([is_generic(p) for p in design.players])
+    total = max(float(weight.sum()), 1e-12)
+    for side, opponents in ((0, kept_off), (1, scored)):
+        on = abs(x[:, side : 2 * players : 2])
+        seen = np.asarray(on.T @ weight).ravel()
+        met = np.asarray(on.T @ (weight * opponents)).ravel()
+        average = float(weight @ opponents) / total
+        played = (seen > 0) & real
+        out[side::2][played] = (met[played] - average * seen[played]) / (
+            seen[played] + _STEADYING_POSSESSIONS
+        )
     return out
 
 
